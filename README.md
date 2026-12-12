@@ -13,24 +13,42 @@ See README1.MD in this repo for detailed info.
 
 # Installation
 
-The installation can be split into four primary steps. Steps X-X: Installation of the Steam client, steps Y-Y: Installation of SCE, 
-
 1. Install the 2023-07-10 Steam client
-I recommend doing this in another folder. You may copy steam.exe from your current Steam client, then run it with the following flags to get Steam to download the old client:
-`-forcesteamupdate -forcepackagedownload -overridepackageurl http://web.archive.org/web/20230711162631if_/media.steampowered.com/client -exitsteam`
+
+I recommend doing this in another folder. Visit the following link and download the 2023-07-10-2.7z file.
+
+https://mega.nz/folder/GRlSCZwY#0qCL7SJkYllwkSr8RAZMYg/folder/jA0EWThJ
+
+After the download, put the files in one folder and extract them all.
+
 2. Block updates
+
 Create a steam.cfg file with the following content:
 ```
 BootStrapperInhibitAll=enable
 ```
 3. Start the client and log in normally one time.
+
 The non-React Login dialog doesn't function, and for the time being, it is left intentionally non-functional.
+
 4. Download the latest sc_ext_package.zip from the Releases in this repo, and extract its steam_root contents into the folder where you installed the 2023-07-10 Steam client, overriding all of the contents of the folder
+
 5. Download the latest Win32 version of libzstd.dll from https://github.com/meta/zstd/releases and place it in the folder.
+
 This is required for ZSTD downloads to work.
+
 6. Take a look at the extrafiles folder in this repo for some extra files you may wish to install.
-(list of files goes here)
+
+* bin\cef\cef.win7x64 - 64-bit CEF 126, with a modification to let it open chrome://flags.
+* friends\FriendsDialog.res - adds a Maximize button to the Friends dialog
+* package\steam_client_win32.manifest - removes the version number from the manifest so some features can continue working
+* resource\layout\screenshotmanager.layout - disables smooth scrolling in the screenshot manager
+* resource\menus\steam.menu - reveals the OS X-exclusive Window menu
+* steam.cfg - a steam.cfg to block updates, the same one whose creation is described above
+
 7. Create a sc_ext_override.ini file in the root of Steam's folder and refer to the Configuration section to find out how to use it.
+
+The old client can coexist with the modern client and its library, however you will need to log in again to the new client after having used the old client.
 
 # Updating 
 
@@ -43,12 +61,31 @@ All of the settings are explained within sc_ext.ini. This section will have expl
 Due to the nature of the development, settings in sc_ext.ini will get updated often, with the entire file getting updated afterwards. To prevent your changes from being lost, make edits in sc_ext_override.ini, by copying the key you want to set and setting it to your desired value there.
 
 Example:
-```[sc_ext]
+```
+[sc_ext]
 force_args=-vgui -nofriendsui -dev -forcevguimarketing
 
 [locale]
 achievement_progress=Postęp: %current% z %target%
 ```
+
+My personal recommendations for some settings:
+`dpi_scaling_option_win7=0` - disables a non-functional DPI Scaling option on Windows 7, unless your system has this function it requires
+`vgui_settings_voice=0` - reveals a hidden page without text
+`vgui_settings_classic_ingame=0` - reveals the old In game page
+`vgui_library_software_art=1` - adds backgrounds to software in the library
+`vgui_library_video_art=1` - adds backgrounds to videos in the library
+`vgui_library_uninstall_button=1` - adds an Uninstall button to items that had nothing to launch, like runtimes
+`vgui_library_news_steam_only=1` - limits the news section to only show Steam's own feeds, more closely resembling the behavior of modern clients
+`vgui_library_news_steam_browser=1` - opens news items in the Steam builtin browser
+`vgui_library_skin_png=1` - if using a skin, this lets most PNG files located in the skin's folder take precedence over the Steam originals
+`vgui_library_cloud_all_games=1` - this lets the otherwise rarely seen Cloud section show up for any game which has a cloud save stored
+`vgui_library_achievement_progress=1` - shows achievement progress as the third line
+`vgui_grid_cache_mb=128` - increases the size of the cache for the grid view
+`vgui_shortcut_icon_no_overlay=1` - removes the shortcut overlay icon for non-Steam games
+`vgui_menu_system_report=1` - brings up a recreation of the System Report dialog from the modern Steam clients, acting similiarly to the way it does there
+`log_join_game=0` - logs pressing the Join Game button in the Game Info dialog, only there for diagnosing an issue. Not needed for most users
+`log_interfaces=0` - logs general interface requests, only required for error reports
 
 # Bugs 
 
