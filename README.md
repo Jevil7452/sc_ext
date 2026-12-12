@@ -39,7 +39,7 @@ This is required for ZSTD downloads to work.
 
 6. Take a look at the extrafiles folder in this repo for some extra files you may wish to install.
 
-* bin\cef\cef.win7x64 - 64-bit CEF 126, with a modification to let it open chrome://flags.
+* bin\cef\cef.win7x64 - 64-bit CEF 126, with a modification to let it open chrome://flags. You'll need to extract libcef.7z
 * friends\FriendsDialog.res - adds a Maximize button to the Friends dialog
 * package\steam_client_win32.manifest - removes the version number from the manifest so some features can continue working
 * resource\layout\screenshotmanager.layout - disables smooth scrolling in the screenshot manager
