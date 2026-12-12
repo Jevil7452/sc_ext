@@ -70,21 +70,37 @@ achievement_progress=Postęp: %current% z %target%
 ```
 
 My personal recommendations for some settings:
+
 `dpi_scaling_option_win7=0` - disables a non-functional DPI Scaling option on Windows 7, unless your system has this function it requires
+
 `vgui_settings_voice=0` - reveals a hidden page without text
+
 `vgui_settings_classic_ingame=0` - reveals the old In game page
+
 `vgui_library_software_art=1` - adds backgrounds to software in the library
+
 `vgui_library_video_art=1` - adds backgrounds to videos in the library
+
 `vgui_library_uninstall_button=1` - adds an Uninstall button to items that had nothing to launch, like runtimes
+
 `vgui_library_news_steam_only=1` - limits the news section to only show Steam's own feeds, more closely resembling the behavior of modern clients
+
 `vgui_library_news_steam_browser=1` - opens news items in the Steam builtin browser
+
 `vgui_library_skin_png=1` - if using a skin, this lets most PNG files located in the skin's folder take precedence over the Steam originals
+
 `vgui_library_cloud_all_games=1` - this lets the otherwise rarely seen Cloud section show up for any game which has a cloud save stored
+
 `vgui_library_achievement_progress=1` - shows achievement progress as the third line
+
 `vgui_grid_cache_mb=128` - increases the size of the cache for the grid view
+
 `vgui_shortcut_icon_no_overlay=1` - removes the shortcut overlay icon for non-Steam games
+
 `vgui_menu_system_report=1` - brings up a recreation of the System Report dialog from the modern Steam clients, acting similiarly to the way it does there
+
 `log_join_game=0` - logs pressing the Join Game button in the Game Info dialog, only there for diagnosing an issue. Not needed for most users
+
 `log_interfaces=0` - logs general interface requests, only required for error reports
 
 # Bugs 
