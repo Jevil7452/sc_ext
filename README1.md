@@ -1,0 +1,793 @@
+# Steam 2023 client runtime extension (sc_ext)
+
+**Target client:** the frozen July 2023 Steam client (build 1689034492), 32- and 64-bit.
+
+sc_ext.dll (steam.exe and 32-bit games) / sc_ext64.dll (64-bit games) bring back the classic VGui client's features natively on the 2023 client - rebuilt from what the 2023 SteamUI.dll / steamclient.dll still contain (their classes, .layout/.res files and strings), one element at a time. No UI files or code from older clients are loaded, and the login components are not touched. Everything is patched in memory only, after its bytes are checked; a different build logs a "mismatch" line and is left alone.
+
+**Settings:** steam_root\sc_ext.ini (sc_ext_override.ini, if present, wins key by key).
+
+Options marked "NOT in the original client" add something no Valve client had; they are off by default (except vgui_library_workshop_fill). "with -vgui" = only in the classic VGui main window (forced by default through force_args).
+
+## FEATURES
+
+*setting, default - details in the sections below*
+
+**Client core, games and the network**
+
+- Steam API v23: current SteamClient / interface versions for current-SDK games (adapters, register_interfaces, client_exports, steamui_api_version - all on)
+
+- ZSTD depot chunks: updated games download again (zstd=1; needs libzstd.dll)
+
+- Workshop downloads: retired UGC details request bridged to Cloud.GetFileDetails (ugc_bridge=1)
+
+- Private betas: access-code branches show and download again (private_betas=1)
+
+- SteamStub games: started with the original steamclient so they don't fail with "load error 3:0000065432" (redirect_skip_steamstub=1, redirect_exclude=)
+
+- Newer steamwebhelper (CEF 126): message numbers translated for the 2023 client, in Steam and the overlay (cef_command_map=1, overlay_cef_command_map=1)
+
+**Startup switches**
+
+- -vgui -nofriendsui forced: classic main window and Friends (force_args)
+
+- -oldbigpicture: the old tenfoot Big Picture (old_bigpicture=1)
+
+- -no-browser: the native "browser disabled" page; the webhelper is stopped once Steam is up; games' in-game browsers per AppID (no_browser=0, no_browser_webhelper_delay=5, no_browser_game_browser_default=init and _override_null/_init/_webhelper; being tested)
+
+- Universe label in the title bar, e.g. "Steam [Internal]" (universe_label=, off)
+
+**VGui Library (vgui_library_page=1, with -vgui)**
+
+- Details view: game list, header (name, icon, Play/Install/Purchase button, play time), header art with fade and colour styles, LINKS / CATEGORIES column
+
+- Sections: Welcome, Rental, Friends, Achievements, Workshop, Non-Steam, Screenshots, DLC, News, Cloud
+
+- List view (2020 columns, sorting, kept column settings) and Grid view (store headers, zoom slider, chrome, custom images)
+
+- Filter button, search, Back / Forward, filter and view kept across restarts, double click / Enter runs a game
+
+- App icons the client could not fetch are filled in and kept on disk (vgui_app_icon_fallback=1, vgui_app_icon_cache=1)
+
+- Grid picture cache and kept headers (vgui_grid_cache_mb=64, vgui_grid_keep_headers=1)
+
+- Extras, NOT in the original client: vgui_library_software_art, _video_art, _uninstall_button, _news_steam_only, _news_steam_browser, _skin_png, _cloud_all_games, _achievement_progress, _achievements_fill, _friends_fill (all 0), vgui_library_workshop_fill (1)
+
+**VGui Downloads page (vgui_downloads_page=1, with -vgui)**
+
+- Game and Workshop rows in sections with collapse arrows, scroll bar, header values, Network / Disk graph, Pause / Resume, row buttons
+
+- Row art fallback through Windows (vgui_downloads_art_fallback=1)
+
+- Library strip above the page (vgui_downloads_library_strip=1)
+
+**VGui Game Properties (vgui_properties=1, with -vgui)**
+
+- General, Updates, Local Files (incl. Move install folder), Language, Betas, DLC, and the Shortcut tab for non-Steam games; opening on a given tab
+
+- Selected Launch Option on General (vgui_launch_option_remember=1)
+
+**VGui dialogs (with -vgui)**
+
+- Launch options dialog (vgui_launch_options=1), with "Always use this option" (vgui_launch_option_remember=1); Play asks for the launch option again
+
+- "Exiting Steam" shutdown dialog (vgui_exit_dialog=1)
+
+- "Delete Game Files?" uninstall confirmation (vgui_uninstall=1)
+
+- Steam Library Folders dialog (vgui_library_folders=1)
+
+**VGui Settings**
+
+- Voice page and the classic In-Game page (vgui_settings_voice=1, vgui_settings_classic_ingame=1)
+
+- DPI scaling checkbox on Windows 7 (dpi_scaling_option_win7=1)
+
+**VGui menus (with -vgui)**
+
+- View > Soundtracks opens the VGui Music page (vgui_soundtracks_music_page=1)
+
+- View > Hidden games (vgui_menu_hidden_games=1)
+
+- View > Players (vgui_menu_players=1)
+
+- Help > System Report as a VGui dialog (vgui_menu_system_report=0 - being tested)
+
+**Friends and chat**
+
+- Invisible status in the VGui Friends menus and the overlay (vgui_friends_invisible=1, overlay_friends_invisible=1)
+
+- Emoticons reach friends on the new chat (chat_emoticons_new_chat=1)
+
+**NOT in the original client, off by default**
+
+- Shortcut icons without the arrow (vgui_shortcut_icon_no_overlay=0)
+
+- Crashes to Windows Error Reporting (crash_wer=0)
+
+**Diagnostics (sc_ext.log)**
+
+- Version line at startup, crash notes (always on), Join Game log (log_join_game=1), interface log (log_interfaces=1, log_interfaces_in_steam=0)
+
+**Other**
+
+- Your own wording: [locale] in sc_ext.ini (English by default)
+- Separate tools: fix_library_art.py (library art), tools\patch_libcef_flags.py (chrome://flags), steamtest\ (interface tests)
+
+## CORE
+
+*adapters, zstd, ugc_bridge, ... - on by default*
+
+- ZSTD depot-chunk support, so modern/updated games download again.
+
+- UGC download bridge: translates the retired k_EMsgClientUFSGetUGCDetails request to Cloud.GetFileDetails, so Workshop content downloads again.
+
+- Full "Steam API v23": SteamClient021-023 plus the current versions of Apps, Friends, Utils, UGC, Input, Video, NetworkingSockets, MatchmakingServers, RemotePlay, Timeline, etc., so current-SDK games run. The About dialog reports v023, read live from the interface registry.
+
+- Server-browser friend counts, grown callback structs, MarkDownloadedItemAsUnused, in-process Timeline call results, and the two v23 steamclient exports (Steam_IsKnownInterface / Steam_NotifyMissingInterface).
+
+## -NO-BROWSER
+
+*no_browser, off by default*
+
+This 2023 build no longer parses a -no-browser switch, but it STILL contains the client's own native "browser disabled" page - the classic VGui one with the "See this Support Article" link (localization tokens #Steam_Browser_Disabled / _KB / _KB_URL). sc_ext drives that native page, so web areas show exactly what the original -no-browser showed, with no sc_ext branding at all.
+
+How it works: SteamUI decides to show the disabled page, instead of a web view, exactly when g_pSurface(VGUI_Surface039)->GetBrowserConfig()->IsBrowserEnabled() returns false - the same check the old switch drove. sc_ext (running inside steam.exe) waits for the surface to come up, then edits that one vtable slot in memory so IsBrowserEnabled returns false. Nothing is patched on disk; the edit lives only while sc_ext is loaded and the option is on, so it is fully reversible.
+
+Turn it on in any of these ways:
+
+- sc_ext.ini:            no_browser=1
+
+- Steam launch options:  add  -no-browser   (or -nobrowser / --no-browser)
+
+- sc_ext.ini force_args: add  -no-browser    to the forced switches
+
+Pair it with -vgui (the classic shell is where this native page lives).
+
+Stopping the webhelper (being tested): the page used to last only until the running steamwebhelper drew the real page over it. The 2023 client cannot START without its webhelper - StartupSteam creates CSteamUISharedJSController's "offscreen shared JS context", the hidden web page all of SteamUI's script (sign-in included) runs in, and waits for the browser (keeping the helper from starting at all was tried in builds 2026.12.11.16 - 2026.12.12.2: Steam never opened). What does work on this client is what a launcher script does: let the webhelper start as usual, then rename its exe and the two error reporters and kill the helper - Steam carries on, and a restart finds no file. With -no-browser sc_ext does the same, from memory:
+
+1. the webhelper starts as usual, so startup and the sign-in are untouched;
+
+2. no_browser_webhelper_delay seconds (default 5) after the helper process appears, the files "go missing": the helper-path routine in chromehtml.dll (54B0) and steamclient.dll (361220) now names a file that is not there, and steam.exe's process starts refuse steamerrorreporter(64).exe with "file not found";
+
+3. then the steamwebhelper.exe processes this steam.exe started, and their child helpers, are ended (as taskkill /f does). When the client tries to restart the helper it gets the missing file and gives up, as with the files renamed.
+
+Nothing on disk is renamed or deleted. Other Steam instances' helpers are left alone, and so is the in-game overlay's browser. A longer delay gives the sign-in more time with the browser; 0 stops it as soon as it appears. Tab highlight: the main window's Store / Community / profile tabs are highlighted by the navigator from the web view's "OnURLChanged" signal, which only comes when the webhelper reports the page's address - so with the browser disabled no tab lit up. When the HTML control opens an address while the browser is disabled (it already fakes the "OnFinishRequest" signal then), sc_ext also sends the OnURLChanged the address would have caused (url, isredirect 0, ispageload 1), through the control's own PostActionSignal - the navigator then highlights the tab as usual. Skins: with no page picture the web panel (CWebPanel - itself the HTML control) paints only its own background and the message. The client's own look gives it a solid background; a skin that makes it transparent (Plexed: WebPanelStyle bgcolor "none", fill "none") leaves the page area under it unpainted, so the previous page's picture stays there until the window is resized (then it turns black). That is for the skin to fix with a fully opaque colour - e.g. in Plexed's resource\layout\uinavigatorpanel.layout (whose own colours section redefines ClientBG as "39 27 49 200" - see-through, so the old picture would still show through it): add WebPanelBG="41 27 49 255" to that colours section, then in WebPanelStyle:
+
+```
+bgcolor="WebPanelBG"
+render_bg { 0="fill( x0, y0, x1, y1, WebPanelBG )" }
+```
+
+(the web pages themselves still cover it when the browser is on). A skin that places the web panel left of the window edge (Plexed: WebPanel margin-left=-7; the client's own layout has 0) cuts the first letter of the message off - also the skin's layout.
+
+Games' in-game browsers (no_browser_game_browser_default, _override_null / _init / _webhelper): some games open a browser inside the game through ISteamHTMLSurface (news, store or sign-in pages). It is served by steamclient's own copy of the webhelper start (CSteamHTMLSurface's m_ChromeIPClient - the steamclient 361220 routine above), which connects to Steam's webhelper; with that stopped, ISteamHTMLSurface::Init() fails, and a game that does not cope with that hangs or crashes (as with -no-browser on older clients, which had the same gap). So with -no-browser, each game's in-game browser gets one of three actions:
+
+```
+null      - it gets no ISteamHTMLSurface at all, as when Steam has none to give.
+            Games written for that skip their browser. Company of Heroes 2 is one:
+            all 19 of its uses check for a missing interface, and its
+            HtmlSurfaceManager counts one as success - while an Init() that returns
+            false is a fatal start-up failure for it ("GAME -- HtmlSurfaceManager
+            initialization returned failure").
+init      - it gets the interface, with Init() returning false (what the SDK lets
+            it return when no browser is available) and CreateBrowser() returning
+            no call (k_uAPICallInvalid) at once. That is what a game sees with no
+            webhelper anyway (as with Steam's own -no-browser), only without the
+            wait for a connection - so it is the default.
+```
+
+webhelper - it is not changed: when it asks for a browser, steamclient starts a webhelper for it (only Steam's own webhelper stays stopped). no_browser_game_browser_default (init) is the action for every game, unless its AppID is in no_browser_game_browser_override_null, _override_init or _override_webhelper (comma separated AppIDs; if one is in more than one list, null wins over init, init over webhelper). The shipped sc_ext.ini already lists the games found so far: 231430 Company of Heroes 2 in _override_null (it only runs with null) and 246620 Plague Inc: Evolved in _override_init (it only runs with init). Plague Inc never uses the in-game browser itself; it is a Unity game whose Steamworks.NET wrapper (com.rlabrecque.steamworks.net.dll) fetches every Steam interface in CSteamAPIContext.Init() and returns false if any is missing - GetISteamHTMLSurface included - so with null SteamAPI.Init() fails ("[Steamworks.NET] Failed to initialize CSteamAPIContext") and the game is left without Steam ("LOAD: Unable to load as steam handler is null"). With init the interface exists and its Init() is never called. Other games built on Steamworks.NET (common in Unity games) need init the same way - one more reason init is the default; Plague Inc stays listed in _override_init so it keeps working if the default is changed. How it works: steam.exe tells the games that its webhelper is stopped (a named mutex, Local\sc_ext_no_browser_games); in a game, sc_ext reads the game's AppID (SteamAppId, set by Steam) and the settings, and changes what the game gets when it asks for ISteamHTMLSurface. A game that loads Steam's original steamclient (SteamStub games - no sc_ext in them) is never changed and gets its browser when it asks.
+
+Log lines (sc_ext.log) show how far arming got:
+
+```
+"no-browser: ON ..."                              option is on
+"no-browser: surface ready; armed ..."            vtable hook in place
+"no-browser: IsBrowserEnabled forced false ..."   fired on first web view
+"no-browser: Store / Community / profile tabs highlight ..."   tab fix armed
+"no-browser: <url> - OnURLChanged sent for it (tab highlight)"
+"no-browser: the webhelper starts as usual and is stopped once Steam is up"
+"no-browser: the webhelper is running - stopping it in N s"
+"no-browser: webhelper stopped (N process(es) ended) ..."
+"no-browser: the webhelper's path was asked for again ..."   a restart refused
+"no-browser: ...steamerrorreporter.exe not started ..."      a reporter refused
+"no-browser: games' in-game browsers ... - default init; overrides ..."  (steam.exe)
+"no-browser: app N - in-game browser ...: null|init|webhelper (default|override)"
+                                                 (in the game's part of the log)
+"no-browser: ISteamHTMLSurface::Init - false ..."           (game, action init)
+"no-browser: a game's in-game browser (ISteamHTMLSurface) - steamclient starts..."
+```
+
+A "gate mismatch" / "not sane" / "never appeared" line instead means the page was not armed (e.g. a different SteamUI build) and nothing was changed.
+
+## -OLDBIGPICTURE
+
+*old_bigpicture, on by default*
+
+Restores the old "tenfoot" Big Picture UI. The full tenfoot UI is still present in this build (CTenfootController, CSteamRootDialog, the /tenfoot/ assets); what disables it is CStartupModeManager's "should use gamepadui" predicate, which July 2023 hardwired to always return true - so every path that would pick the old UI is overridden to the CEF "gamepadui" one ("forcing gamepadui, overriding tenfoot/bigpicture"). This is the same gate the May-2023 -oldbigpicture flag drove; sc_ext forces it back to false, so Big Picture opens the old UI again.
+
+With it on, entering Big Picture (e.g. Alt+Enter, or the menu) opens the old tenfoot UI instead of the CEF one. The classic -vgui main window is unaffected (its own mode check runs earlier and is left alone). Nothing is patched on disk
+
+- the predicate is hooked in memory only while the option is on.
+
+Turn it on:
+
+- sc_ext.ini:            old_bigpicture=1
+
+- Steam launch options:  add  -oldbigpicture
+
+- sc_ext.ini force_args: add  -oldbigpicture
+
+Log lines (sc_ext.log): "old-bigpicture: requested ..." then "old-bigpicture: ON - Big Picture / Alt+Enter will open the old tenfoot UI". A "predicate prolog mismatch" line instead means a different SteamUI build and nothing was changed.
+
+## UNIVERSE_LABEL
+
+*universe_label, off by default*
+
+Shows a chosen universe name in brackets in the root window title ("Steam [Internal]", "Steam [Beta]", ...), the way internal (non-public-universe) Valve builds label themselves. Normally the title appends the LIVE universe name only on internal builds (public builds show a plain "Steam"), so a public client never shows one. sc_ext forces the internal-title path and substitutes the universe enum that feeds the suffix formatter, so the bar reads whatever you pick.
+
+Two title sites are each patched in two places (in memory only, while the option is on): the "universe == public" chooser branch is forced to the internal path (NOP at RVA 0xB05EE / JMP at 0x248848), and the "call edx; push eax" that pushes the live universe enum (RVA 0xB0612 and 0x248889) becomes "push \<enum>; nop". Cosmetic only.
+
+Set it in sc_ext.ini:
+
+```
+universe_label=internal     ("Steam [Internal]")
+universe_label=beta         ("Steam [Beta]")
+universe_label=dev          ("Steam [Dev]")
+universe_label=public       ("Steam [Public]")
+universe_label=             (empty / off: title untouched)
+```
+
+(1-4 also work, mapping to Public/Beta/Internal/Dev.) -internaltitle on Steam's command line / force_args is a shortcut for universe_label=internal.
+
+Log lines (sc_ext.log): "universe-label: requested ..." then "universe-label: ON - title bar forced to [\<name>]". A "byte mismatch" / "incomplete patch" line instead means a different SteamUI build and nothing (or only part) was changed.
+
+## PRIVATE BETAS
+
+*private_betas, on by default*
+
+Steam no longer includes private (access-code) branches in the game info it sends - only a "privatebranches" marker - so the 2023 client accepted codes but never showed the branch. Current clients fetch it with a newer message after the code check (ClientPICSPrivateBetaRequest/Response, EMsg 8907/8908). sc_ext sends that request from the 2023 client's own code-check job, keeps the returned branch data in sc_ext_privatebetas.bin, and merges it into the game's info whenever the client reads it, so the branch appears in the Betas dropdown (VGui and CEF), can be opted into, and downloads normally. The data is a snapshot: if the private branch gets a new build, enter the code again. Log lines start with "private-betas:".
+
+## CHAT EMOTICONS FOR THE NEW CHAT
+
+*chat_emoticons_new_chat, on by default*
+
+The -nofriendsui chat turns ":name:" for emoticons you own into "ːnameː" (U+02D0) and sends messages the old way (CMsgClientFriendMsg). The new chat never reads that form, so friends on it got no emoticon - the original client behaved the same. A 1:1 message that carries one is now sent as the new chat sends it: FriendMessages.SendMessage with ":name:" and contains_bbcode, through the client's own IClientUnifiedMessages; the server should turn that into [emoticon]name[/emoticon] (an [emoticon] tag sent directly showed up on the new chat as plain text). The log line shows the start of what was sent and what the server made of it. Once the server has accepted it, the client's old send still runs for everything on your side (chat window, history) with only its network step skipped, so the friend gets it once. The send waits for the server's reply (up to 2 seconds); without an OK the message goes out the old way. Messages without emoticons, and group chats, are unchanged. The server also sends such a message back to your own session, which showed it twice in your chat window until Steam restarted. Each message sent this way is remembered (by friend and text, for a minute, from just before it is sent) and its one copy from the server is dropped - the server tells your session about a message you sent ("ːnameː" form) and the client stores it as yours a second time; the old FriendMsgEchoToSender and the new FriendMessagesClient.IncomingMessage are watched the same way. Log lines start with "chat-emoticons:".
+
+## VGUI LAUNCH OPTIONS
+
+*vgui_launch_options, on by default with -vgui*
+
+When a game with several launch options is started, the 2023 client hands the "ShowLaunchOption" step of the launch to the CEF UI. sc_ext shows the classic dialog instead, rebuilt from the 2023 client's own steam/cached/LaunchOptionsDialog.res: one radio button per launch option (the client's own descriptions, e.g. "Play %game%"), Launch continues the launch with that option, Cancel / closing the window cancels it - the same calls the 2020 dialog made. Play in the VGui library (details header, list, grid) and in the game menu asks for the launch option, so the dialog comes up - see "Play asks first" under ALWAYS USE THIS OPTION. Log lines start with "vgui-launch-options:".
+
+## ALWAYS USE THIS OPTION
+
+*vgui_launch_option_remember, on by default*
+
+Newer clients remember a game's launch option: "Always use this option" in their launch options dialog, and "Selected Launch Option" (Ask when starting game / each option) on the General tab of Properties. The 2023 client has no code for it, so sc_ext adds both to the VGui dialogs:
+
+- the launch options dialog gets an "Always use this option" checkbox under the options (the dialog grows by one row). Launching with it ticked remembers that option; launching with it clear forgets a remembered one, as the newer client does. A game with a remembered option then starts with it straight away, without the dialog.
+
+- Properties > General gets the "Selected Launch Option" dropdown for games with two or more launch options. It takes the place of the layout's Big Picture per-game overlay row (which 2023 leaves empty and hidden), so it sits under Steam Input with the same style. Choosing "Ask when starting game" brings the dialog back.
+
+Where it is kept: exactly where the newer client keeps it - the user's local config (localconfig.vdf), key WebStorage\Apps\\<appid>\DefaultLaunchOption\\<hash>, value the option's number ("-1" = ask). sc_ext writes it through the 2023 client's own config store, the same way the 2023 SteamUI's Storage.SetString does. \<hash> is the newer client's hash of its launch option list, so a changed list forgets the choice. sc_ext builds that list exactly as the newer client's SteamUI does (number, description, game name, type, VR flag, game-theater-exempt flag), so both clients use the same entry and see each other's choice. Play asks first: the 2023 client only reaches its launch option step when Play passes launch option -1 ("ask"), which only its CEF UI did - the VGui library's Play and the game menu's Play passed 0, so the first option started straight away and neither "Ask" nor a remembered option took effect. With vgui_launch_options on, both now pass -1, as 2020's VGui Play and the newer client's Play do: one launch option still starts at once; with several, the remembered one starts, or the dialog asks. (The game menu's Play is a one-byte change in its RunGame message, only after its bytes check out - log line "vgui-launch-options: the game menu's Play asks ...".) Texts: the newer client's own strings in the client's language (taken from its steamui files, 31 languages), or [locale] launch_option_remember / launch_option_ask / launch_option_label. Log lines start with "launch-option:".
+
+## VGUI EXIT DIALOG
+
+*vgui_exit_dialog, on by default with -vgui*
+
+The 2023 client still has the classic "Exiting Steam" dialog (CSteamShutdownDialog, steam/cached/steamshutdowndialog.res) and its shutdown controller still creates it, but it then also tells every CEF page that registered for User.RegisterForShutdownStart / State / Done / Failed, and the CEF shutdown dialog covers the VGui one. sc_ext makes those four registrations drop the callback, so only the VGui dialog (with its "waiting for game / download / cloud / logoff" lines) is shown; the desktop-browser UI mode also gets the VGui handler. Log: "vgui-exit: ON ...".
+
+## VGUI UNINSTALL CONFIRMATION
+
+*vgui_uninstall, on by default with -vgui*
+
+The 2023 client still has its VGui "Delete Game Files?" / "Delete Application Files?" box (CGameActions' native uninstall-confirm handler), but its uninstall manager only uses it when the CEF UI hasn't registered for the confirmation - and it always has. CGameActions::DeleteApp also brings the library window up (out of mini mode) so the CEF dialog has somewhere to appear. sc_ext patches the manager to take its native path and drops that library restore, as in the 2020 client. Covers the library's right-click "Uninstall..." and everything else that goes through the manager.
+
+Off: vgui_uninstall=0.  Log: "vgui-uninstall: ON ..." at startup.
+
+## VGUI FRIENDS: INVISIBLE STATUS
+
+*vgui_friends_invisible, on by default*
+
+The VGui Friends list (-nofriendsui) lives in friendsui.dll. Its status menu builder already contains an "Invisible" item (status 7, "#Friends_invisible"), but adds it only when the new friends UI is active - and in that layout it drops Away, Busy, Looking to Play/Trade and Offline. sc_ext patches friendsui.dll as it loads so the classic menu shows Invisible right above Offline, with the usual check mark when you are invisible. The status handler and the status name table already handle Invisible, so nothing else changes. Only the July 2023 friendsui.dll is patched (checked byte for byte). The main window's Friends menu (regular and mini mode) gets the same: steam.menu already defines Invisible between Busy and Offline, and the menu updater already checks it when you are invisible, but in the classic layout it hides the item. sc_ext hooks that menu updater and shows the item again after each update; the first time, it logs the Friends menu's items ("vgui-friends-invisible: main window menu bar ..."). The in-game overlay's Friends window is the same friendsui.dll, running inside GameOverlayUI.exe, which sc_ext is not otherwise part of (the overlay loads the plain steamclient.dll). steam.exe starts the overlay suspended, loads sc_ext.dll into it, then lets it run; in the overlay sc_ext does nothing but this friendsui patch. Log (steam.exe): "overlay: sc_ext loaded into the overlay process"; then lines from GameOverlayUI.exe. Overlay only off: overlay_friends_invisible=0.
+
+Off: vgui_friends_invisible=0 (all of these menus).  Log: "vgui-friends-invisible: ON ..." once for the main window menu and once when the Friends UI module loads.
+
+## DPI SCALING OPTION ON WINDOWS 7
+
+*dpi_scaling_option_win7, on by default*
+
+Settings > Interface has a "DPI scaling" checkbox (SettingsSubInterface.res defines it for every Windows). The settings page hid and disabled it in code unless the OS is Windows 10 or newer and user32.dll has SetThreadDpiAwarenessContext; both checks are skipped, so it shows on Windows 7 too. The setting (HKCU\Software\Valve\Steam DPIScaling) is saved as usual, but the client applies it through SetThreadDpiAwarenessContext, which stock Windows 7 does not have: there it changes nothing. Off: dpi_scaling_option_win7=0. Log: "dpi-scaling-option: ..." line.
+
+## SETTINGS: VOICE PAGE AND CLASSIC IN-GAME PAGE
+
+*vgui_settings_voice, vgui_settings_classic_ingame, both on by default*
+
+The 2023 client still ships steam/cached/SettingsSubVoice.res and SettingsSubOverlay.res but no code that builds them. sc_ext adds both to the VGui Settings dialog, laid out by those .res files as they are, with 2023 code behind each control:
+
+```
+Voice        after Cloud. Microphone device name, Change device (Windows recording
+             devices), microphone and speaker volume, microphone boost (only enabled
+             when the hardware has it), Test microphone (toggles the client's voice
+             calibration; the level meter follows the input peak), Repair audio (the
+             client's mic re-init), voice transmit mode (auto / push-to-talk /
+             push-to-mute) and the push-to-talk key (enabled for push-to-talk and
+             push-to-mute). The 2023 localization has no text for this page, so its
+             labels and its list entry show their tokens ("#Steam_..."). The list entry
+             token, #Steam_Settings_VoiceTitle, is a guess named like the other tabs.
+In-Game      right after the 2023 In-Game page, which stays; both are titled In-Game.
+(classic)    Enable overlay, overlay and screenshot hotkeys, screenshot notification /
+             sound / uncompressed copy, Set screenshot folder (the 2023 folder dialog
+             and checks) and the overlay home page. Same settings as the 2023 page: OK
+             writes only what was changed on this page, after the 2023 page has saved.
+```
+
+Both pages save on OK, like the rest of the dialog. Off: vgui_settings_voice=0 / vgui_settings_classic_ingame=0. Log: "vgui-settings: ..." lines.
+
+## VIEW > SOUNDTRACKS
+
+*vgui_soundtracks_music_page, on by default with -vgui*
+
+2023's View menu item asks for steam://open/library/view/soundtracks, which ends in the web library. With this on, that item opens the VGui Music page instead (the navigator's own "music" page, CMusicPage_Details - albums, artists, playlists, the page 2020 reached from the Library's Music choice). Only the menu item is redirected; the URL from anywhere else is left to the client. Log: "vgui-soundtracks: ..." lines.
+
+## VIEW > HIDDEN GAMES
+
+*vgui_menu_hidden_games, on by default with -vgui*
+
+The menu item asks for steam://open/library/collection/hidden (the web library's hidden collection), which in VGui mode only brought up the plain library. 2020's View > Hidden games showed the library with the navigator's Hidden filter - the GAMES menu's "Hidden (n)" entry, which 2023's navigator still builds. With this on, the item opens the library and hands the navigator that same filter (SetFilterPanel: page 2, filter_flags 4000h). A game is hidden the 2020 way: right click > Set categories... > "Hide this game in my library"; a hidden game's menu has "Remove from hidden". Log: "vgui-menu: View > Hidden games - the library with the Hidden filter".
+
+## VIEW > PLAYERS
+
+*vgui_menu_players, on by default with -vgui*
+
+The menu item asks for steam://friends/players, which goes to the new Friends UI - kept from opening by -nofriendsui, so nothing happened. The VGui Friends UI still answers steam://friends/oldplayers with 2020's Players dialog (Current players / Recent players tabs); with this on, the menu item asks for that. Log: "vgui-menu: View > Players - the VGui Players dialog".
+
+## HELP > SYSTEM REPORT
+
+*vgui_menu_system_report, OFF by default - being tested*
+
+The menu item asks for steam://open/systemreport, which only the new (web) UI answers, so nothing opened in VGui mode. The report itself is still made by SteamUI's system report controller: it writes systemreport-\<date>\<time>.txt into its folder and can upload it to Valve. With this on, the menu item opens a VGui dialog laid out like the new client's System Report window: the title, "Steam has collected the following Steam logs and data for your system:", the report in a scrolling box, and Submit / Copy / Close.
+
+- The 2023 controller picks its report folder with GetTempFileNameW (%TEMP%\XXXX.tmp, a new name every Steam start) - but Windows creates that name as an empty FILE, and the controller only checks that the path exists, so the report file could never be created in it ("failed to open system report file" in logs\steamui_system.txt). Before a report is made, sc_ext replaces that empty file with a folder of the same name (only if the file is empty). Log: "... - the controller's folder "..." was an empty temp file - now a folder". (If the controller was never set up at all, sc_ext runs its own Init first.)
+
+- The content on Windows: the 2023 controller only fills the file on SteamOS 3 (the output of steamos-systemreport) and leaves it empty everywhere else. The newer client fills it with a "systemreport" KeyValues document made by its own SteamUI. The 2023 client makes the same kind of document for Steam Support (what the help site asks for through User.RequestSupportSystemReport): IClientUtils::GenerateSupportSystemReport, then GetSupportSystemReport. sc_ext asks for that while "please wait" shows and writes its text into the controller's report file, so the box shows it, Copy copies it and Submit uploads it. The zip of system logs that comes with it is not used. Log: "... asking for the client's support report", "... the client's support report: N bytes of text written to the report file".
+
+- If that report cannot be had, the empty report is shown as made (an empty box, no error) and Submit does nothing - there is no point in uploading an empty report.
+
+- If making the report fails, the client's own reason is copied from logs\steamui_system.txt into sc_ext.log ("... - client log: ...").
+
+- Opening the dialog makes a new report (the same controller call the new UI makes); "Collecting system information..." shows until it is done. Submit and Copy wait for it.
+
+- Copy puts the whole report on the clipboard (as the file has it). Submit uploads that report through the controller, as the new client's button does; the line at the bottom left says when it is done or if it failed. Nothing is uploaded unless Submit is pressed.
+
+- In the box, tabs are shown as spaces (8-column stops) - VGui's text box has no tab stops.
+
+- The layout is sc_ext's own, written to steam\cached\sc_ext_systemreport.res (again if it is missing or out of date). Its texts are the newer client's own (title, the line above the box - "please wait" while the report is made, "uploading" while it is submitted - the buttons, and the upload result), in the client's language; [locale] system_report_\* replaces any of them. Only "could not be generated" has no newer-client text.
+
+- The newer client's own collector (computer model, CPU flags, GPU and monitors, RAM, disks, OS details, Windows error reports) lives in its SteamUI, not in steamclient; the 2023 support report covers similar ground but is not identical.
+
+Log: "vgui-menu: Help > System Report - the VGui dialog", "... - generated (1) \<file>", "... - N bytes shown from \<path>", "... - submit \<file> -> \<code>", "... - upload answered \<code>".
+
+## VGUI LIBRARY
+
+*vgui_library_page, on by default with -vgui*
+
+The 2023 client lost the VGui library's own code (CGamesPage_Details and its sections, the List and Grid views - both are rebuilt too, see below), but its main-window slot, the shared game filter, the classic game list control (still used by Small Mode) and every gamespage_\*.layout file remain. The Library tab ("library", "library/..." pages) opens a VGui Details-view page built from resource/layout/steamrootdialog_gamespage_details.layout, with the client's own game list on the left, set up as 2020's details page set it up (icon + name columns, sections, collapse arrows, sorting, typing to jump, its right-click menu). Being restored one piece at a time. Stage 2 adds the details header for the selected game, rebuilt from its layouts (gamespage_details_gametitleheader / _subheader / _subheader_labels):
+
+- the game's name (for a non-Steam shortcut, which has no app info: the name the library shows for it)
+
+- the game's icon at 32x32 (a non-Steam shortcut's own icon is asked for in its large size; the client's general icon routine hands shortcuts the list's 16x16 one)
+
+- the Play / Install / Preload button, worded and styled by 2020's rules (Launch for tools, Watch for videos); clicking it does what the list's right-click Play does. A game in the library you do not (or no longer) own gets 2020's Purchase button (Renew for an expired license, Activate for a guest pass). A non-Steam shortcut is started by its game ID (shortcut type, its ID in the high half) - what the client's RunGame needs for it; the plain app ID started nothing.
+
+- PLAY TIME (the client's playtime cache) and LAST PLAYED, or the purchase / added date when the game hasn't been played in the past year (as 2020 did)
+
+The header strips size themselves as 2020's did (name + spacing; labels + button + margins), reading GameDetailsTitleHeader.HorizontalSpacing and GameDetailsSubHeader. HorizontalSpacing / .VerticalMargin from the layouts' colors sections. While the page is shown the Library tab is highlighted, and the navigator shows the groups 2020's details page asked for (library, filters, views - not the URL bar or zoom). The play time labels sit beside the button: 2020 placed them after a client-list arrow (ClientListButton) that 2023 can no longer create, so a zero-width stand-in by that name takes its spot in gamespage_details_subheader.layout (without the button style, whose arrow image would otherwise be drawn beside the labels). Back / Forward: the navigator keeps no history of its own - it records each of its VGui pages in the web view's history (a blank data: page naming the page) and switches back to that page when Back / Forward lands on it. The VGui Library and Downloads pages skip the navigator's own page switch, so sc_ext records them the same way (with the navigator's own code for that step), and Back / Forward now move between them and web pages in order. The game list keeps its own settings again - shown columns (Icons), collapsed sections, sort - in the main window's user config (SteamRootDialog), as 2020's list did. Search works again: the navigator's search handler and the shared game filter are intact in 2023, but the navigator never stored its search box (still made by uinavigatorpanel.layout); sc_ext stores it when the page is built. The filter button beside the search box ("GAMES" - All games, Recent, Installed, Favorites, Applications, Videos, Hidden, ...) works again: 2023 keeps the navigator's filter menu builder, its SetFilterPanel handler and the apply routine, but only makes a plain MenuButton "library_filters" from the layout and never stores it where the apply routine looks ([nav+27Ch]), so nothing happened. sc_ext stores it and gives it 2020's OnShowMenu (the navigator's builder). Picking a filter shows the library page with it, the button shows the filter's name, and the choice is applied again whenever the page is shown. (Recent groups the games by Today / Yesterday / ... as 2023's list does, and, as 2020, sorts them by last played, newest first - 2023's list no longer has that sort, so it is 2020's, rebuilt; other filters sort by name again.) The filter is kept across restarts, as in 2020: the navigator still writes filter_flags and filter_tag (the category, for a user category) into the main window's user config when Steam saves it, but 2023 dropped the part of its ApplyUserConfigSettings that read them back. That part is added after the client's own, so the Library opens with the filter it had when Steam was closed. Log: "vgui-library: game filter restored ...". Double click (or Enter) on a game runs it, as 2020's page did: the list turns a double click into Enter for its parent, and the page runs the selected game (RunGame, like the right-click Play) when exactly one is selected. The title strip shows the game's icon left of its name (the same CSteamApp image the list's icon column uses, drawn at 2020's 32x32 - the list keeps its own row size); as in 2020 it appears once the image has loaded. Small Mode: its page looks into the main window's games-page slot with dynamic_cast, so the Library (and Downloads) page interfaces carry type info of their own - without it, switching to Small Mode crashed. The right column (LINKS, CATEGORIES), as 2020's UpdateDetailsData filled it for the selected game (the controls are still in steamrootdialog_gamespage_details.layout):
+
+- steam:// links, opened by the link itself (2023's own game actions open the same URLs): Achievements (only when the game has any - IClientUserStats), Discussions, Support, Community Groups (search by the game's name), News, Store Page, Community Hub, Steam Guides, Write a review (not for demos), DLC (only when it has DLC).
+
+- Manual: the game's own manual URL from its app info, in the external browser.
+
+- CD key, guide, controller configuration and Set/Change categories call the same CGameActions handlers 2020's link messages reached (ViewCDKey, ViewGuide, OpenTwoFootConfigurator, OpenEditTagsDialog). Their show/hide tests are 2023's game menu's for the same items (CD key flag, guide, connected Steam / PS4 controller).
+
+- Send guest pass: only when the account has a guest pass for the game; opens steam://guestpasses/ as 2020's page did.
+
+- CATEGORIES: one line per category the game is in ("favorite" reads Favorites), style rightcolumntag; the link below reads "Set Categories..." or "Change categories..." and opens the client's VGui Edit Categories dialog.
+
+- Non-Steam shortcuts and games the client only knows by number get no links (2020 the same); nothing shows without exactly one game selected.
+
+Differences from 2020: no parental-lock handling on the links (2020's CParentalURLLabel greyed them under Family View); the "may write reviews" account flag 2020 checked for Write a review has no 2023 counterpart; categories also show for temporary shortcuts (2023's IClientShortcuts has no such query). Header art (headerimagea/b, the 1024x550 picture behind the title), as 2020's page did it whenever another game is selected - the new picture fades in over the old one in 0.6 s:
+
+1. one of your own screenshots of the game (up to 5 random picks from the client's local screenshot list, not much taller or wider than 2:1; skipped when Family View blocks that feature), scaled to 1024 wide, the middle 550 rows, tinted red, green or blue at random; non-Steam shortcuts use their own screenshots too, applications never (2020's screenshot pick returned nothing for them);
+
+2. otherwise the store's generated header: \<StorefrontCDNURL>/gamedetailsheader/ \<appid>/header_t_\<0-5>.jpg (the address 2023's old Big Picture still builds);
+
+3. otherwise, and always for applications (software), steam/cached/ game_details_header_red / green / blue in turn (2020 tested for applications twice - no screenshots, no store header - so software only ever had these).
+
+vgui_library_software_art=1 (off by default; NOT in the original client) gives applications steps 1 and 2 like games. vgui_library_video_art=1 (off by default; NOT in the original client) is for videos and series (the Movies section): the store answers 404 for their generated header, so after steps 1 and 2 they get one of the store page's own screenshots, picked at random from store.steampowered.com/api/appdetails?appids=\<appid>&filters=screenshots (an episode without a store page of its own uses its series' / film's), scaled, cut and tinted like step 1. Applications and tools get the same fallback when vgui_library_software_art=1 and the store has no generated header for them (tools - games some developers file as "tools" - follow 2020's game path otherwise: your screenshots, then the store header, which the store often does not have for them). Only the app ID is sent; nothing about you. 1 and 2 get their alpha (the fade towards the list and the body) from steam\cached\game_details_header_mask.tga in the Steam folder, and the picture's main colour picks the -red / -green / -blue styles of the LINKS / CATEGORIES headings and the header's labels (all still in the 2023 layouts). Pictures are decoded by Windows (GDI+); 2020 used its own JPEG reader. Log: "vgui-library: header art for \<appid> - ..." (what was asked for, what came back, which picture and colour were used). The sections below the header (2020's Welcome, Friends, Achievements, DLC, Cloud, News ...; their layouts are still in 2023, their code is not) are coming back one at a time, stacked in the page layout's "detailsbody" region as 2020 stacked them:
+
+- Welcome (gamespage_details_welcome.layout): the "Game Info" heading ("Application Info", "Tool Info", ... by type), then
+  - what to do next: "To launch \<game>, click the Play button above." (or install / pre-load / coming soon / not available on your platform - 2020's order of checks; worded for games, applications, videos, tools and demos by the "$apptype" variants of the strings)
+  - when none of your friends plays it: the Community group search and Add a Friend links (not under Family View's friends lock)
+  - the forums / Steam Support line (the support-only line when Family View locks the store)
+
+  Shortcuts and games the client only knows by number get only the first line. The links sit in the text (RichText, as 2020). The heading takes the header art's colour (gamedetails-headerlabel-red / -green / -blue). The friends count is IClientFriends::GetCountFriendsWhoPlayGame, which 2020's Friends section asked and passed on. 2020 rebuilt the text on every details update; here it is rebuilt when the selection or one of its inputs changes. The texts go through the panel's own localize helper, which picks the "token$apptype=\<type>" variants from the panel's "$apptype" dialog variable (ILocalize::ConstructString on its own does not, so most strings stayed as raw #tokens in the first try).
+
+- Rental (gamespage_details_rental.layout): "Rental Information" for a rented video - "You have until \<date> to begin watching ..." before you start it, "... You now have until \<date> to complete watching it." after; the date as 2020 (and 2023's own Panorama rental panel) formats it, strftime "%A, %d %B %H:%M:%S" in local time, so day and month names are English. Steam no longer rents videos, so it will rarely if ever appear.
+
+- Friends (gamespage_details_friends.layout + _friends_list.layout): the friends who play the game, two rows of avatars - those in it right now ("N friends are playing X now"), then the rest ("N (more) friends play X"; in-game first, then online, then offline) - each 40x40 avatar framed by graphics/avatarBorderInGame / Online / Offline as 2020 drew it, as many as fit in the row and a "+N" box for the others. Clicking an avatar opens that friend's profile; "View all friends" and "+N" open the Community's "friends who play" page (steam://url/CommunityFriendsThatPlay/\<appid>). Applications get their own wording. Shown when at least one friend plays it; a friend whose avatar the client has not loaded yet is left out until it has (2020 did the same). Right-clicking an avatar opens that friend's menu, as in 2020: the VGui friends list (friendsui.dll's FriendsUIInterfaceV001, the same call 2020 made) builds it for the friend, and it opens at the avatar. Needs the VGui friends list (-nofriendsui). Hovering an avatar shows 2020's tooltip: the friend's name, then "#friends_ingametooltip" with the game (or, if that string is not loaded, the game's name) or the status (Online, Offline, Away, Busy, Snooze, Looking to Trade / Play). 2020 had the name as the tooltip's title; 2023's tooltip has no title line any more, so the name is the first line of its text. A friend in a non-Steam game shows the name only. vgui_library_friends_fill=1 (off by default; NOT in the original client): 2020 made at most 24 avatars a row, whatever its width; with this, each row shows as many as fit in its width (up to 64), the "+N" box still taking the last place when some are left out. Still one row each. Log: "friends - as many avatars as fit in each row".
+
+- Achievements (gamespage_details_achievements.layout + _achievements_most_recent.layout + _achievements_locked.layout): "ACHIEVEMENTS" for a game that has any (IClientUserStats GetNumAchievements, as 2020; hidden while parental controls block feature 3, as 2020's parental panel was). Under it, as 2020:
+  - once one is unlocked, the most recent one (GetLastAchievementUnlocked): its icon in the achievementbg_recent frame, its name, "\<n> of \<m> (\<p>%) unlocked so far" (dialog variables achieved_achievements, available_achievements, achieved_percent) and a progress bar filled achieved / available; hovering the icon shows its name and description;
+  - "You've unlocked everything" when nothing is left;
+  - while some are left, up to 18 locked ones in order of how many players have them (GetMostAchievedAchievementInfo / GetNextMostAchievedAchievementInfo), achieved and hidden ones left out, each icon in the achievementbg frame, as many as fit in the row with a "+N" box in the last place for the rest; hovering shows the name and description;
+  - "View all achievements" and the "+N" box open your achievements page for the game (steam://url/SteamIDAchievementsPage/\<appid>).
+
+  2020 asked for the game's stats when it was selected (RequestCurrentStats) and for the global unlock percentages once they came in, and redrew on the stats callbacks; here both are asked for once per selection and the section follows the page's 2-second refresh, so icons and the locked row can fill in a moment after selecting a game. Until the global percentages are in, no locked icons show (2020: the same). As with the Friends avatars, the name is the first line of the tooltip (2023's tooltip has no title line). It counts for the Welcome rule (2020: the same). vgui_library_achievement_progress=1 (off by default; NOT in the original client): a locked achievement that counts towards a target (e.g. "kill 10 ...") gets a third tooltip line, "\<current> / \<target>" (wording: [locale] achievement_progress), from 2023's IClientUserStats GetAchievementProgress (2020's client never showed it); it is re-read on every refresh, so it follows your progress. Achievements without a target are unchanged. Log (first five): "achievement \<name> progress - min, current, max". vgui_library_achievements_fill=1 (off by default; NOT in the original client): 2020 showed at most 18 locked achievements in the row, whatever its width; with this, as many as fit in the row's width (up to 64), the "+\<n>" box still taking the last place when some are left out. Still one row (the layout's height for it). Log: "locked achievements - as many as fit in the row". Log: "achievements for \<appid> - \<n> of \<m> unlocked, most recent "\<name>", \<k> locked shown, \<h> hidden left out (as 2020)", "view all achievements of \<appid>".
+
+- Workshop (gamespage_details_communityfiles.layout + _workshop_details.layout + _community_file.layout): for a game whose app info marks the Workshop visible (common/workshop_visible - the client still keeps it) and that parental controls do not block (feature 2, as 2020's parental panel), a row with the Workshop banner and "Create, discover, and play content created by the Steam Community.", then up to three of the game's items, as many as fit beside it, and "Browse the Workshop" under them (steam://url/SteamWorkshopPage/\<appid>). Each item, as 2020:
+  - its preview picture (resource/icon_community_preview until the picture is in, then the picture scaled to fit the frame), its title, and its rating: 0 to 5 stars (resource/\<n>_star), score x 5 rounded up when it has more than 10 votes, else none;
+  - its author's avatar in the in-game / online / offline frame, when Steam has the avatar (usually friends); hovering shows the name and status (as the Friends avatars) and a click opens the author's items for the game (steam://url/SteamIDCommunityFilesPage/\<steamid>/\<appid>);
+  - hovering the item shows its description (at most 300 x 90, as 2020); a click opens it (steam://url/CommunityFilePage/\<id>).
+
+  The items come from 2020's requests, sent once per selection: EnumeratePublishedWork-shopFiles (2020's arguments), then for the first three their details (IClientUGC CreateQueryUGCDetailsRequest / SendQueryUGCRequest: title, description, author, preview address), their rating (GetCREItemVoteSummary) and the preview picture over HTTP. Only the game's app ID and the item IDs are sent. An item shows once its details are in, so items can appear a moment after selecting a game. The requests go through the client's own interfaces (their answers only come back on the client's own connection). It counts for the Welcome rule (2020: the same). Differences from 2020: the preview is kept at no more than 512 pixels wide (2020 kept the full picture - only the scaled one is shown either way); right-clicking the avatar did nothing visible in 2020 and does nothing here. vgui_library_workshop_fill=1 (on by default; NOT in the original client): 2020 showed at most three items however wide the window; with this the row shows as many as fit, up to the 10 that 2020's request returns. Details, rating and preview are asked for only for the items there is room for - widening the window asks for more. 0 = 2020's three. The banner (resource/workshop_banner) is named by the layout; with vgui_library_skin_png=1 a skin's workshop_banner.png is put in its place. Log: "workshop for \<appid> - result \<n>, \<k> returned of \<total>", "workshop item \<id> "\<title>" - author shown / not shown, preview asked for / none", "... - preview: HTTP \<status> ..." when a picture cannot be shown.
+
+- Non-Steam (gamespage_details_nonsteam.layout): for a non-Steam shortcut or a game the client only knows by number, "Non-Steam Mod or Shortcut" with "Some detailed information on \<game> is unavailable because it is a non-Steam mod or shortcut ..."; for a shortcut marked as an OpenVR application, "OpenVR Application" and its own text (the shortcut's OpenVR flag read through IClientShortcuts GetShortcutInfoByAppID). As 2020: localized with the panel's "gamename" variable, inserted as RichText with its links, no scroll bar, as tall as the text plus GameDetailsNonSteam. ExtraVerticalSpacing.
+
+- Screenshots (gamespage_details_screenshots.layout + _screenshots_list.layout): "SCREENSHOTS" and a row of your newest screenshots - the 8 most recent (the client's own screenshot list for the game, by its game ID, so non-Steam shortcuts too), each from its thumbnail file, scaled to GameDetailsScreenshots.ImageHeight (108) high, newest first, as many as fit; a "+N" box for the rest (it takes the last picture's place when it would not fit beside it), then "View all screenshots". The box and the button open the screenshot manager: 2020 opened its VGui one on the game; this uses 2023's own "View Screenshots" action, steam://open/screenshots/\<game ID>. The pictures themselves do nothing when clicked (as in 2020). Shown when the game has at least one screenshot on this computer; reloaded when that number changes.
+
+- DLC (gamespage_details_dlc.layout): "DOWNLOADABLE CONTENT" for a game with DLC - the newest DLC's store header (the store CDN's \<id>/header.jpg, by 2023's own CDN address helper as 2020 used its own; resource/dlc_generic_header until it arrives or if it cannot be had) under resource/dlc_overlay, "Latest item added: \<date>", the DLC list and "Find more DLC in Store". The list as 2020's: an installed mark, name, install state ("Installed" / "Not installed" / "Game not installed"), the Enable box (only while the game is installed and does not manage its own DLC) and "Purchased on \<date>" / "Added on \<date>", newest first. Ticking / unticking Enable enables / disables that DLC; selecting a row shows its header and date above. Below 590 pixels wide the picture and date are hidden (2020: the same). The DLC section does not count for the Welcome rule (2020 left it out too).
+
+- News (gamespage_details_news.layout + _news_item.layout): "RECENT NEWS" with up to three posts - title, "\<date> - \<feed>" (else the author), the first 300 characters (whitespace trimmed, HTML entities decoded, links clickable) and "Read more" (opened outside Steam when the post is on another site, as 2020 flagged it), then "View all news" (steam://url/AppNewsPage/\<appid>). The posts come from Steam's news service: 2020 asked \<community CDN>/news/newsforapp/v0001/?appid=\<id>&count=3&maxlength=300 on its address helper; 2023's own helper gives the same address and the same request is made (as JSON instead of VDF - only the format of the answer differs). If that address does not answer, api.steampowered.com's ISteamNews/GetNewsForApp (the same news) is asked instead. Only the app ID is sent. Shown when at least one post came back; never for non-Steam shortcuts or unknown games (2020: the same). Log: "news for \<appid> - asking ...", "... - \<n> item(s)". Two options for it, both off by default (NOT in the original client): vgui_library_news_steam_only=1 asks only for Steam's own feeds - the developers' announcements and patch notes (feeds=steam_community_announcements,steam_updates, count=10) - and skips any other post that still comes back, so posts from news sites (in any language) are left out; the service filters by feed, not by language. Log: "news - \<n> item(s) from other feeds skipped". vgui_library_news_steam_browser=1 opens every news link ("Read more" and the links in the text) in Steam's own browser - the main window's web page, exactly as the console's "open \<url>" does (the same call: the root dialog shows navigator page web/http/\<url> and comes to the front). Steam marks even its own announcements as external, which is why they go to your default browser otherwise. (steam://openurl is not used: in the 2023 client its browser is Big Picture's and only exists while Big Picture runs.) Log: "news link \<url> - in Steam's browser".
+
+- Cloud (gamespage_details_cloud.layout, _cloud_file.layout, pagination_panel.layout): "STEAM CLOUD", "\<n> files in the Cloud" (the "...for this application" wording for software), then one row per file: icon, name, last sync date (YYYY-MM-DD, local, as 2020 printed it) and sync state (Synced / Local changes / Remote changes / Conflict / Syncing / Unknown), ten to a page with 2020's page links (First, \<, five page numbers, >, Last, "..." where pages are skipped, "Showing \<start>-\<end> of \<total>") when there are more. Double click opens a file; right click opens its menu: Open, Open with..., Show in folder, Delete. Open runs the app with the file when the app's appinfo (config/supported_cloud_documents) gives a launch format for its extension, otherwise opens a file type Windows knows and offers "Open with" for any other. Delete asks first, then deletes the file from Steam Cloud, uploads the app's cloud state and reloads the list. 2020 showed this section ONLY for applications (software) and listed ONLY their Steam Cloud documents (file root 11) - so for games it never appeared; a hidden client setting (@bCloudDetailsEnabled, default off) lifted both limits. That is the default here too. vgui_library_cloud_all_games=1 does what the hidden setting did: the section shows for every game with Steam Cloud files, listing all of them. Either way Steam Cloud must be on for your account and for the game. It counts for the Welcome rule (2020: the same). Differences from 2020: 2020 kept only the first three characters of a file's extension when looking up its launch format and its Windows file type, so ".json" and the like never matched - the whole extension is used here; the delete question has Delete and Cancel buttons (2023's message box can no longer carry 2020's Delete-only OK command, so the client's QueryBox is used). Log: "cloud for \<appid> - \<n> file(s), \<m> listed (documents | all files)", "cloud file ... - open / open with / explore / launched with ...", "... deleted".
+
+Skins: the header's fade mask (steam/cached/game_details_header_mask.tga) is read from the skin first (\<skin>\steam\cached\), as 2020 did; plain and run-length 32-bit TGAs are read, and a skin copy that cannot be read falls back to the stock one. Log: "header art - mask \<file> (\<w>x\<h>...)". The client adds the chosen skin (SkinV5) as a "by request only" search path, and vgui2 asks that path only for \<picture>.tga - so a skin's .png never replaces a stock picture. vgui_library_skin_png=1 (off by default; NOT in the original client): for the pictures sc_ext names itself (the DLC list's installed mark resource/dlc_installed, resource/dlc_generic_header, the header's default red / green / blue pictures, the friends' avatar borders, the Workshop items' pictures and star ratings, and the Workshop banner) the skin's .png is used where it has one. Other pictures the client's own code or the .layout files name still follow vgui2's rule. Which sections show follows 2020's page layout: each section by its own rule, and Welcome is hidden when the game has play time and another section is showing (so a game you have played that friends also play shows Friends, not Welcome; screenshots count the same way, as do Achievements, Workshop, News and Cloud). The button stays hidden for states 2020 handled through code 2023 no longer has (not owned, streaming from another PC, VR). An installed item with nothing to launch (a runtime, e.g. Steamworks Common Redistributables) has no button, as in 2020. vgui_library_uninstall_button=1 (off by default; NOT in the original client) gives it the modern library's Uninstall instead: "Uninstall..." (#Steam_RightClick_DeleteLocalContent, grey detailsbutton style), which sends CGameActions the same "DeleteApp" the list's right-click "Uninstall..." sends - so the VGui uninstall confirmation follows. Log: "uninstall button -> DeleteApp \<appid>". The Downloads page keeps "library/downloads". List view (2020's CGamesPage_List): the VIEW icons beside the search box switch between the List and Details views again - 2023's layout still makes them, but nothing answered them. As 2020: the icons open games/list and games/details through the navigator (so Back and Forward go between views), the current view's icon is drawn selected, and the choice is remembered (2020 kept it as "gameUIPanel" in the main window's user config; 2023 still writes that key but always as 2, its only games page, so sc_ext keeps it under its own key "sc_ext_gamesview" in the same place; Details by default, as 2020). The List view is the game list filling the page (steamrootdialog_gamespage_list.layout) with 2020's columns: game logo (the game's small library logo, a placeholder until it is in), name, favorite, Steam Cloud state, status, Metascore, last played - plus the game icon, developer and size on disk, hidden by default; right-click the column headers to show or hide them. Column widths, order and visibility are kept per user (GamesPage_List/GamesList in the main window's user config, as 2020). Sorting: click a header - name, favorite, cloud, status, last played and size sort as in 2020 (2023 kept only the name sort; the others are 2020's, rebuilt); with the Recent filter the list sorts by last played, newest first, and goes back to the previous sort afterwards. Enter or a double click runs the selected game. The cloud icons and logo placeholders come from steam/cached (icon_cloud_\*.tga, listview_placeholder0-3.tga). A game list made after the client has loaded its apps (the List view's, the first time it is opened) is handed every app once, as the client's app change notifier does for a listener that asks for all of them - 2023's list only takes in apps that change after it is made, so it used to miss games until the filter changed. Log: "list view - \<n> apps passed to the new list". Collapsing or expanding a section (GAMES, TOOLS, ...) in one view does the same in the other, and in Small Mode, as 2020: the list's collapser is watched and the navigator told (2023's navigator still passes it to the games page and Small Mode; 2020's pages told it from their "CollapserChanged" handler). Log: "vgui-library: list view created", "... list view" / "details view", "... view restored from the user config", "section "\<name>" collapsed / expanded in the \<view> view
+
+- passed to the other view".
+
+Grid view (2020's CGamesPage_Grid, with its CGridItem and CGridItemChrome): the Grid icon opens games/grid - every game the filter shows as its store header picture, on 2023's own WrapPanel laid out by gamespage_grid.layout (justified rows, 18 px apart), sorted by name (by last played with the Recent filter, as 2020). The zoom slider beside the VIEW icons (2023's layout still has it; the navigator shows it for the Grid view only, as 2020) sizes the pictures from half to full height, 3/4 at first, and is kept in the main window's user config ("zoom", 2020's key). Pictures are only made for the games on screen (2020 also dropped them again when they scrolled away and loaded them anew when they came back; here a picture that scrolls away is kept - vgui_grid_cache_mb, 64 MB by default, about 150 pictures at the default size; past that the longest-hidden ones go; 0 = 2020's way - and a game the CDN answered 404 / 403 / 410 for is not asked again this session): a custom grid image the client knows of (userdata\\<id>\config\grid\\<appid>.png/.jpg) first, else the header the client already keeps in appcache\librarycache, else \<appid>/header.jpg from the client's CDN (2020 always asked the CDN; its HTTP cache did what the library cache does now). Newer games are not at that CDN path any more (404, or a ~1.4 KB blank grey stand-in): their art is under store_item_assets/steam/apps/\<appid>/\<hash>/header.jpg, which only the store's own entry names, so for those the store is asked (store.steampowered.com/api/appdetails?appids= \<appid>&filters=basic - only its "header_image", and only an https steamstatic.com address is followed) and the picture fetched from there. A header that came from the network is kept as appcache\librarycache\\<appid>_header.jpg (where the client keeps them; only when none is there, or only the blank stand-in), so it is not fetched again next time - vgui_grid_keep_headers=0 turns that off. A stand-in already in the library cache is passed over. Log: "grid view - \<appid>: no header.jpg at the old CDN path (...) - asking the store", "\<appid>: the store names https://...", "... (store, kept in librarycache)". Each is sized to the layout's GridView.OriginalImageWidth x Height and put on steam/cached/gridview_shadow.tga, as 2020 drew it. While a picture loads: gamespage_grid_loading.layout - a placeholder (steam/cached/gridview_placeholder_0-3.tga) with the game's name; no picture to be had (and for non-Steam shortcuts and mods): gamespage_grid_loadfailed.layout, with the game's icon. Each item takes the game's state as its style (GameItem_Installed, _Updating ..., the styles a skin can set). The cursor on a game brings up its chrome (gamespage_grid_chrome.layout): the launch label worded by 2020's rules (Play, Install, Preload, Coming Soon, Activate, Renew, Purchase) and DETAILS, which opens the Details view with that game selected (its section opened, scrolled to it); double click launches, right click opens the client's game menu; the chrome fades out when the cursor leaves. Enter runs the game under the chrome, Up / Down move the chrome to the previous / next game. "Coming Soon" is disabled, as 2020 set it, and a disabled label still sends its click, so clicking it, double-clicking the game or Enter do nothing for a game that is not out yet (log: "grid view - \<appid>: nothing to launch"). Membership follows the filter and the search box (the client's app change notifications, as 2020, and a look at the filter every second); a game's style and launch label follow its state. Custom images (2020's "Set custom image..." / "Remove custom image"): while the Grid view asks for a game's menu (right click), the menu gets 2020's extra entry - "Set custom image...", or "Remove custom image" for a game that has one - just before the favorites / hidden entries, as 2020's menu had it (2023's menu builder lost only that call; for non-Steam shortcuts it comes after View Screenshots, 2020 put it before). Set custom image opens 2020's dialog from 2023's own setcustomimagedialog.layout: type a file name or Browse (the Windows file dialog vgui2 still offers, or vgui's own if that fails, as 2020), then Set Image - the old picture is removed and the file copied to userdata\\<id>\config\grid\\<gameid>.\<its extension>, where the client looks for it, and the game's picture is reloaded. A file that isn't there (or isn't a .png/.jpg/.jpeg/.tga, the ones the client reads) shows the "try again" line instead. Remove custom image asks first (deletecustomimagedialog.layout, Continue / Cancel), then deletes the picture and the game falls back to its header. The dialogs' texts are the client's own; any it lacks are logged once ("custom images - the client's text has no #SteamUI_..."). Log: "grid view - Set custom image for \<appid>", "custom image for \<appid> set (.png)", "Remove custom image for \<appid>", "custom image for \<appid> removed". Log: "vgui-library: grid view created", "grid view - \<n> games (\<a> added, \<r> removed)", "grid view - details of \<appid>", "\<appid> selected in the details view", "grid view - shadow picture loaded / not found", "grid view - no header picture for \<appid> (HTTP ...)". If the navigator's layout made no zoom slider, one is made the way 2020's navigator made its own (new Slider(navigator, "library_zoom")), in the ZOOM label's group. The first time the Grid view is on screen, what the navigator has of the zoom controls is logged: "grid view - navigator: \<control> (class at +0x...) shown / hidden at x,y size WxH, group 0x...", "grid view - the navigator had no zoom slider - made one ...". App icons the client could not fetch (vgui_app_icon_fallback, on by default; a fix, not in 2020): the client asks \<cdn.steamstatic.com/steamcommunity/public/>images/apps/\<appid>/ \<icon>.jpg once a session for each icon it shows, and when that request brings nothing the icon stays empty everywhere (list, details header, grid, menus) for the session. Icons uploaded since are served from other paths. When the client's own request comes back empty (its handler, 2023 2862F0, is hooked; the request's context value is the appid), the other hosts are asked at once; as a fallback, while a library or downloads page is on screen, an icon still empty 20 s after the client asked for it is asked for on shared.fastly / shared.akamai.steamstatic.com (community_assets/images/apps/...), then cdn.cloudflare / cdn.akamai.steamstatic.com, and put into the client's own two icon pictures (16x16 and 32x32, corners softened as the client does), so it shows everywhere. Log: "app-icon-fallback: \<appid> - the client's request for its icon (\<hash>) brought nothing - asking other hosts", "\<appid> - icon filled in (WxH, \<host>)", "\<appid> - no host has its icon (last answer HTTP ...) - it stays empty". Icons on disk (vgui_app_icon_cache, on by default; not in 2020, which fetched every icon every session): each icon that comes in - from the client's own request or from the other hosts - is kept as appcache\sc_ext_icons\\<icon hash>.jpg, and when the client next makes that app's icon (2023 285EE0) it is filled in from there at once, then the client is told the icon changed so lists repaint it. The hash names the picture, so a game that changes its icon gets a new file. The client still sends its own request; if it comes, it simply replaces the picture with the same one. Log: "app-icon-cache: \<appid> - icon from disk" (first three), "app-icon-fallback: failed requests retried at once; icons kept in appcache\sc_ext_icons ...". Log: "vgui-library: ..." lines.
+
+## NEWER STEAMWEBHELPER
+
+*cef_command_map, on by default*
+
+chromehtml.dll (the client's side of the web helper link) and steamwebhelper.exe tag every message with a number from one shared list. The webhelper in the CEF 126 install (CL 9382826) has five entries the 2023 client doesn't know, added after SetUIMode (131), so every number from there up is 5 higher. One of the shifted ones, BrowserFocusChanged (161), is the 2023 client's ToggleFindInPageDialog - that's why the find bar kept opening while typing in a page. The IME (non-Latin text input) commands, window moves/shows, the resize grip, context menus and the shutdown handshake were off as well. At startup sc_ext reads bin\cef\cef.win7x64 (or cef.win7) \steamwebhelper.exe; when it is that newer generation, it translates the numbers both ways where chromehtml sends a command and where it reads one. Commands the 2023 client has no slot for (e.g. Restart-JSContext, the process-info ones) are dropped. With the 2023 webhelper nothing changes. The in-game overlay's web browser has the same link (GameOverlayUI.exe loads the same chromehtml.dll), so with the newer webhelper steam.exe also loads sc_ext into GameOverlayUI.exe and the overlay translates too (overlay_cef_command_map, on by default; only the translation and the Friends Invisible patch run there). Only tested against the CEF 126 webhelper; other versions may number things differently. Log: "cef: ..." lines (the overlay's are tagged GameOverlayUI.exe).
+
+## CRASH NOTES
+
+*always on, steam.exe only*
+
+When Steam hits a fatal-kind exception (access violation etc.), sc_ext.log gets "crash note:" lines - where it happened (module+offset), the registers, and the return addresses on the stack - so the crash can be traced. Nothing is handled or changed; Steam's own crash reporter still runs (unless crash_wer=1, below). At most 10 per run.
+
+## CRASHES TO WINDOWS ERROR REPORTING
+
+*crash_wer, off by default; NOT in the original client*
+
+steam.exe only (games keep their own crash handling). With crash_wer=1 Steam's crash handling is switched off and a crash is left to Windows, so Windows Error Reporting handles it (its "has stopped working" dialog, its dump/report settings, a debugger set as AeDebug). Steam catches crashes in three places; all three are turned off:
+
+- tier0's CatchAndWriteMiniDump wrappers (steam.exe's own copy and tier0_s.dll's), which run the code inside a catch-all that writes a minidump and ends the process: the wrapper calls the code directly instead, so the exception keeps going up;
+
+- crashhandler.dll (Breakpad) is not loaded - tier0 and steamclient carry on without it, as they would if the file were missing;
+
+- unhandled-exception filters (tier0's and Breakpad's) are not installed, so an unhandled exception reaches Windows' own handling.
+
+The crash note above is still written first. Log: "crash-wer: ..." lines.
+
+## YOUR OWN WORDING FOR SC_EXT'S TEXT
+
+*[locale] in sc_ext.ini / sc_ext_override.ini*
+
+Text that sc_ext itself adds to the client - not Steam's own, which comes from Steam's language files - can be reworded or translated in the [locale] section at the end of sc_ext.ini; an sc_ext_override.ini [locale] section overrides it key by key, as with the settings. A missing or empty key keeps sc_ext's default. %name% placeholders are filled in by sc_ext and may be moved or left out; an unknown one stays as written. The file may be ANSI (the system code page) or UTF-8 without a BOM; the text is passed on as UTF-8. Each key is read once, the first time it is needed - restart Steam after a change. Log: "locale: \<key> = "\<text>"" for each key that has your text. The keys are listed in sc_ext.ini, empty, with their English defaults in the comments. Text that the newer Steam client also has defaults to that client's own wording in the client's language (31 languages, from its steamui files - see langstr.h); a [locale] key replaces it in every language. Keys so far:
+
+```
+achievement_progress     the locked-achievement tooltip line of
+                         vgui_library_achievement_progress; %current%, %target%;
+                         default "%current% / %target%"
+launch_option_remember   "Always use this option" (launch options dialog)
+launch_option_ask        "Ask when starting game" (Properties > General)
+launch_option_label      "Selected Launch Option" (Properties > General)
+system_report_title      System Report dialog: title
+system_report_subtitle   the line above the report
+system_report_generating while the report is made ("please wait")
+system_report_submitting while it is uploaded
+system_report_submit / system_report_copy / system_report_close   the buttons
+system_report_failed     the report could not be made (sc_ext's own English text)
+system_report_submitted / system_report_submit_failed   the upload result
+```
+
+New sc_ext text will get its key here and in sc_ext.ini as it is added.
+
+## JOIN GAME DIAGNOSTICS
+
+*log_join_game, on for now - log only*
+
+The Game Info dialog's Join Game button and the friends list's Join Game both end in the server browser's CDialogGameInfo::OnConnect. sc_ext logs what that dialog knows when it is pressed (friend, server address, whether the server answered, appid, game folder, players, whether a password is needed - never the password itself) and every step it takes: the friend's rich-presence join (IClientFriends::NotifyRichPresenceJoinRequested), the game-server path (ConnectToServer -> IRunGameEngine::IsRunning / RunEngine, with the command line and its result: ok / mod not installed / app not found / not initialised) and NotifyGameServerChangeRequested for a game that is already running. Also logged: which way OnConnect will go for a friend (persona flags - flag 2 = in a joinable game -, the game the friend plays and their rich-presence "connect" value, masked like the command line: with all three it joins through rich presence, else through the server), and the dialog's questions to the server: each RequestInfo (it cancels the query still out, so every press of Join Game while the server has not answered starts the wait again), the answer with how long it took (ping, players, map), or that no answer came. Nothing is changed. Log: "join: ..." lines. 0 = not logged.
+
+## VGUI DOWNLOADS PAGE
+
+*vgui_downloads_page, on by default with -vgui*
+
+The 2023 client has no VGui downloads page code (CDownloadsPage, CDownloadSummaryPanel and vgui::SectionedListPanel are gone), but the main window's page navigator still reserves page 8 for "downloads", the per-game row panel (CAppDownloadPanel), the rate graph control and the layouts (resource/layout/downloadspage.layout, downloadsummarypanel.layout, appdownloadpanel.layout) are all still there. sc_ext rebuilds the page on those, one stage at a time:
+
+```
+stage 1               the page exists again: Downloads switches the main window to a
+                      VGui page built from downloadspage.layout, with the summary
+                      header's layout.
+stage 2 (this build)  game rows: one CAppDownloadPanel per item in the client's download
+                      list (the same list the CEF page shows - downloading, queued,
+                      paused, completed), in that order. The old sectioned list control
+                      is gone, so rows are stacked; the mouse wheel scrolls.
+                      What the 2020 page did around the rows is back too:
+                      - the four row displays. The 2023 row only kept "downloading" and
+                        "paused" (= "Update Required" + Download Now); "in queue" and
+                        "completed" (Ready to Play / Running..., "x / x" downloaded, time
+                        completed) are rebuilt from the same calls the 2020 row made.
+                      - the row buttons. They only post messages; the page handled them:
+                        X on a finished row takes it off the list, X on a queued row takes
+                        it out of the queue (it then shows Update Required), Download Now
+                        moves a game to the front. As in 2020, the row that is downloading
+                        has neither button.
+                      - the header's Pause / Resume button: stops or restarts all
+                        downloading. Shown as in 2020: Resume while downloading is off,
+                        Pause while something downloads, hidden otherwise.
+                      Row pictures: the row fetches <appid>/capsule_231x87.jpg from the
+                      store CDN once and reads it with the client's small JPEG reader.
+                      Two things then look like "no art":
+                      - some capsules are large files (0.6 - 1.4 MB for a 231x87 picture);
+                        the picture only appears once the download is through, several
+                        seconds after the row.
+                      - the reader only takes ordinary 3-component JPEGs; a capsule it
+                        rejects is dropped without a word. With
+                        vgui_downloads_art_fallback=1 those bytes are decoded by Windows
+                        (GDI+, loaded only then) and given to the row the way its own
+                        handler does it. The same switch repeats a refused request (not
+                        HTTP 200) once with the file name from the game's app info.
+                      The log follows each row's picture ("art for app N - request ...",
+                      "- answer: ...", "- read by Windows instead ...", "after 8 s - ...").
+                      Section headings: as in the 2020 list, the game that is downloading
+                      sits on top without a heading, then "Queued", "Update Required (not
+                      queued)" and "Completed", each only while it has rows; same sizes
+                      and spacing as the old sectioned list, drawn with the heading styles
+                      downloadspage.layout still carries. Left of each heading is the
+                      collapse arrow: click it to fold the section's rows away and again
+                      to bring them back. (2020's SectionedListPanelCollapser is gone; its
+                      base class and its styles/arrow images are still in the client and
+                      are used directly.)
+stage 3 (this build)  the header's values, filled twice a second as the 2020 page did:
+                      Current / Peak (the client's own running download statistics, shown
+                      in bytes or bits per Settings > Downloads), Total (this session),
+                      Disk usage (write rate of the game that is downloading), plus the
+                      two lines that only show when they apply: "Throttling limited to
+                      <rate>" and "Auto-downloads limited to <from> - <to>".
+                      Also: LIBRARY > Downloads in the top navigation now opens this page
+                      too (it asks for "library/downloads", the CEF library's own view).
+stage 4 (this build)  the graph behind the header values, with its Network / Disk legend:
+                      the last 100 seconds, network as bars and disk as a line, each
+                      scaled to the next step of 1 KB ... 128 MB that fits. Points are
+                      only added while something is downloading, so afterwards the last
+                      picture stays, as it did in 2020. Built from the client's own
+                      vgui::GraphPanel, placed and coloured by downloadsummarypanel.layout.
+stage 5 (this build)  - the scroll bar. As vgui::SectionedListPanel did: a vertical
+                        vgui::ScrollBar (the client's own, "SectionedScrollBar", width
+                        from the scheme's ScrollBar.Wide) at the list's right edge, shown
+                        only while the rows are taller than the list; the rows then get
+                        the width left of it. Wheel, arrows and dragging all move it.
+                      - row height as in 2020: the page gave the list a 120-pixel line
+                        height and a row took the larger of that and its own height.
+                      - Workshop rows (2020 CAppSubscriptionsDownloadPanel, built from the
+                        client's own ugcdownloadpanel.layout): one per game whose
+                        subscribed Workshop items the client is downloading on their own,
+                        i.e. not as part of a game update, under the "Workshop" heading
+                        (between "Update Required" and "Completed"). The data comes from
+                        the client's subscribed-file download tracker, which 2023 still
+                        keeps up to date. Shown: Updating / Paused / Ready, size done /
+                        total, items done / all, progress bar, rate and time remaining
+                        (every 2 s, 5-sample average), the game's logo (community CDN,
+                        read by Windows like the art fallback). Buttons: pause / resume
+                        (the CGameActions messages that are still there) or, once ready,
+                        X to take the row away; VIEW ON WORKSHOP opens your updated
+                        subscriptions for that game. As in 2020, no row for an app the
+                        client does not know or a "config" app.
+                      - the "Auto-updates enabled" link on a game row opens the VGui
+                        Properties dialog on its Updates tab (see VGUI GAME PROPERTIES).
+```
+
+With stage 5 every part of the 2020 page is back, apart from the inner panel noted under Skins below. The Library strip (filter button + search box) shows above the page, as it did on the older VGui clients' Downloads page (2020 hid it there). The page answers the navigator the way 2020's Screenshots page did: only the strip, no view buttons or zoom. Picking a filter goes to the games list with it, as from the Library page; text typed in the search box filters the games list. Needs the VGui library page (vgui_library_page) to be on - without it the strip stays hidden on Downloads. Off (2020 look): vgui_downloads_library_strip=0. Skins: nothing on the page is coloured, sized in type or given a font from code - all of that comes from the three layouts and steam.styles, the skin's copies when it has them. (The one colour value in the code is the "no tint" white a row's picture is drawn with, as the client's own picture code passes it.) Styles are picked by class name, so the page's panels answer with the names the 2020 page had: CDownloadsPage, CDownloadSummaryPanel, SectionedListPanel (the list, also as the rows' ancestor), CAppSectionHeader and SectionedListPanelCollapser, CAppSubscriptionsDownloadPanel (Workshop rows), and the scroll bar is a plain ScrollBar named SectionedScrollBar. Not there: 2020's inner SectionedListPanelInterior panel - a skin rule that names it finds nothing. Note that Valve's own downloadsummarypanel.layout fixes the header's background itself (colors { panelBackground = "12 27 38 255" }); a skin that does not ship that file gets Valve's dark blue header.
+
+Off: vgui_downloads_page=0.  Log: "vgui-downloads: ..." lines.
+
+## VGUI STEAM LIBRARY FOLDERS
+
+*vgui_library_folders, on by default with -vgui*
+
+Settings > Downloads > "Steam Library Folders" (CGameActions::OpenContentManagmentDialog) only asks the CEF UI for its storage page in the 2023 client. sc_ext opens the classic dialog instead, built from the client's own steam/cached/contentmanagmentdialog.res and the 2023 SteamUI's install-folder code (the same code the CEF storage page uses):
+
+- columns Folder / Default / Installed / Used Space / Free Space, as 2020
+
+- Add Library Folder: the VGui folder picker, then SteamUI's own add routine, with its usual messages (drive root, not empty, not writable, drive already has a library...)
+
+- right-click a folder: Make Default Folder, Remove Library Folder (the default folder can't be removed), Repair Library Folder (the "Steam Library Repair" window; runs steamservice.exe /repairlibrary like the 2023 client and reports when it is done)
+
+Off: vgui_library_folders=0.  Log: "vgui-library-folders: ..." lines.
+
+## SHORTCUT ICONS WITHOUT THE ARROW
+
+*vgui_shortcut_icon_no_overlay, off by default; NOT in the original client*
+
+A non-Steam shortcut whose icon was chosen from an .exe (Properties > Shortcut > Choose Icon...) shows that icon with the Windows shortcut arrow: the 2020 and 2023 clients both ask the surface (vgui2_s GetIconImageForFullPath) for it with the link-overlay flag (SHGFI_LINKOVERLAY), while a shortcut's own exe, or an image file (.tga / .png), comes without it. vgui_shortcut_icon_no_overlay=1 clears that flag (one "push 1" -> "push 0" in SteamUI's shortcut-icon routine, checked before patching), so the chosen icon shows plain in the game list, the details header and the Shortcut tab. Log: "shortcut-icon-overlay: ON ...".
+
+## VGUI GAME PROPERTIES
+
+*vgui_properties, on by default with -vgui; work in progress*
+
+The July 2023 SteamUI no longer contains the classic CGamePropertiesDialog: right-click > Properties (CGameActions::GameProperties) just asks the CEF UI to show its dialog. Everything the old dialog was built from is still in the 2023 client, though: the vgui::PropertyDialog / PropertyPage / Frame classes in SteamUI.dll, the gameproperties_\*.layout files and the #Steam_GameProperties_\* strings. sc_ext replaces GameProperties() and assembles the dialog from those 2023 parts, following how the 2020 client built it. No files from an older client are loaded. Restored so far:
+
+1. The dialog: "\<game> - Properties" title, Close button, remembered position, one window per game.
+
+2. General tab, from the 2023 client's own gameproperties_general.layout:
+   - Homepage / Developer / Manual links (appinfo extended/homepage, developer, developer_url, gamemanualurl)
+   - "Enable the Steam Overlay while in-game"  -> config %d\OverlayAppEnable (refused with the client's own message if the overlay is off client-wide)
+   - "Use Desktop Game Theatre ..."             -> config %d\DisableLaunchInVR
+   - Set launch options...    -> the 2023 client's native CGameLaunchParametersDialog
+   - Create desktop shortcut  -> the 2023 client's CGameActions::CreateDesktopShortcut
+   - Steam Input per-game dropdown -> config %d\UseSteamControllerConfig (saved when the dialog closes; takes effect on the next game launch)
+
+   Hidden, because the 2023 client has nothing behind them: External Signup, the family-sharing notice and the per-game Big Picture overlay dropdown (that per-game setting no longer exists in 2023).
+
+3. Updates tab, from the 2023 client's own gameproperties_updates.layout:
+   - Automatic updates dropdown (always / only on launch / high priority) with its explanation text -> IClientAppManager Get/SetAppAutoUpdateBehavior
+   - "View \<game> update history" link (steam://updatenews/\<appid>)
+   - Background downloads dropdown (follow global setting / always / never) -> IClientAppManager Get/SetAppAllowDownloadsWhileRunningBehavior; the first entry names your global default, as 2020 did
+   - Steam Cloud: per-game checkbox -> IClientRemoteStorage Is/SetCloudEnabledForApp, usage line from GetQuota; the section only appears for games with a cloud quota (and without appinfo ufs/hidecloudui), and the "Visit Settings / Downloads + Cloud" link only when Steam Cloud is off for your account
+
+   Dropdowns apply as soon as you pick an entry; the checkbox when you click it. The interface pointers are only used if they are steamclient's own IPC proxies for those interfaces (checked at run time); otherwise those controls are left off.
+
+4. Local Files tab, from the 2023 client's own gameproperties_localfiles.res:
+   - "Disk usage: N MB on drive X:" and "Current content BuildID" (IClientAppManager GetAppContentInfo / GetAppInstallDir); "Disk usage: none" when not installed
+   - Browse local files...        -> opens the install folder in Explorer
+   - Backup game files...         -> the 2023 client's native backup wizard
+   - Delete local content...      -> the 2023 client's own VGui confirmation box (CGameActions' native uninstall-confirm handler, used by the 2023 client when no CEF UI has registered for it); on OK the client's own uninstall runs
+   - Verify integrity of game files... -> the 2023 client's native verify
+
+   Backup and Verify are greyed out unless the game is fully installed and not running, as in 2020; the tab refreshes itself every couple of seconds.
+   - Move install folder...       -> the "Move Install Folder" dialog, rebuilt (the 2023 client still has its layout steam/cached/movelibrarydialog.res, its strings and IClientAppManager CanMoveApp / MoveApp / GetMoveAppProgress / CancelMoveApp; only the 2020 dialog class is gone). As in 2020: the button only shows for an installed game with files on disk that the client says can be moved (CanMoveApp, as the 2023 CEF page asks it); the dialog names the game's current library folder and offers the other library folders; Move Folder starts the move, shows a progress bar and turns Close into Cancel; at the end it says how many files were moved or why it failed, in the client's own update-error words (the 2023 client reports a move's result as an app-update error code, 0 = no error; 2020's was a different code). One move dialog at a time.
+
+5. Language tab, from the 2023 client's own gameproperties_language.res (only for games that list more than one language, as in 2020):
+   - dropdown of the game's languages (IClientAppManager GetAvailableLanguages, named with the client's own #SteamUI_Selection_\* strings), current one selected (GetCurrentLanguage); picking one applies it right away (SetCurrentLanguage) and Steam downloads that language's content
+   - greyed out while the game is running
+
+6. Betas tab, from the 2023 client's own gameproperties_betas.res (only for games with betas, public or private, as in 2020):
+   - dropdown: "NONE - Opt out of all beta programs" + the game's betas as "\<branch> - \<description>" like the 2020 client, current one selected (the 2023 client's own CSteamApp::GetBetas / GetActiveBeta); picking one opts in right away through CSteamApp::SetBeta, and the result line says whether it worked
+   - beta access code box + "Check Code": IClientAppManager::CheckBetaPassword; the answer (callback 1280020) shows "Access code correct ..." and the private beta is added to the list, or "Beta access code invalid."
+   - dropdown greyed out while the game is running
+
+7. DLC tab, from the 2023 client's own gameproperties_dlc.res (only for games with DLC, as in 2020): the list of your DLC with Item / Install / Acquisition Method / State columns (the Install checkbox column is left out for games whose appinfo says depots/AppManagesDLC = 2, as in 2020), built on the 2023 client's own ListPanel and CSteamApp data; ticking/unticking Install calls IClientAppManager::SetDlcEnabled; the list is rebuilt whenever the tab is shown; "View available downloadable content for this product" opens the store's DLC page.
+
+8. Shortcut tab - the whole dialog for a non-Steam shortcut, as in 2020 (one tab, "Shortcut"), from the 2023 client's own steam/cached/gameproperties_shortcuts.res, page class CSubGamePropertiesShortcutPropertiesPage:
+   - Name / Target / Start In, filled from IClientShortcuts GetShortcutInfoByAppID (the 2023 client's own interface; its reply is read as the CMsgShortcutInfo it is)
+   - the shortcut's icon, 32x32 over IconPlaceholder: 2020's ResetData took the large icon from CSteamApp's shortcut-icon routine and its Paint drew it in that label's bounds; here an ImagePanel, moved onto those bounds in the page's PerformLayout (once the .res settings are applied), draws the same icon (an .exe's own icon, an image file, or graphics/streaming_shortcut_32), looked up again while the dialog is open so a newly chosen icon appears
+   - "Run this as an OpenVR application" check box (IsVRShortcut)
+   - Change...: the 2023 client's VGui file picker ("Add a Game", All Files / Program Files (\*.exe), started in the target's folder); the pick goes through SetShortcutFromFullpath, as in 2020
+   - Choose Icon...: the same picker with Image Files (\*.tga,\*.png) added, started in the icon's (else the target's) folder; SetShortcutIcon, an .exe quoted, as in 2020
+   - Set launch options... -> the same launch options dialog as on General
+
+   Name, Target, Start In and the OpenVR box are saved with Close (2020's ApplyChanges: SetShortcutAppName / SetShortcutExe / SetShortcutStartDir / SetOpenVRShortcut); a picked target or icon is saved right away and the fields show the new values. The Steam Play controls in that .res file show as they did in 2020; nothing in the 2020 page handled them.
+
+All tabs of the 2020 dialog are now restored. Opening it on a given tab: CGameActions::GamePropertiesPage (the "GamePropertiesPage" message - a Downloads row's "Auto-updates enabled" link sends it - and steam:// gameproperties/\<appid>/\<page>) also went straight to the CEF dialog in 2023; it now opens this dialog and switches to the tab named, as the 2020 dialog's SetActivePage did (general, update(s), localfiles, language(s), betas, dlc; anything else leaves it on the tab it shows). The right-click "DLC" item (CGameActions::ViewDLC) also went to the CEF dialog in 2023; as in 2020 it now opens this dialog on its DLC tab (a game without DLC has no DLC tab, so the dialog stays on the tab it shows, as in 2020). Off: vgui_properties=0 (Properties then opens the CEF dialog again). Log: "vgui-properties: ON ..." at startup, "vgui-properties: opened for \<appid> (\<name>, \<type> or non-Steam shortcut)", "IClientShortcuts ready" (once, when the first non-Steam game is shown), "shortcut \<appid> saved / target picked / icon picked" and "General page for ..." per dialog, plus one line per setting changed. A "mismatch" / "does not match" line means a different SteamUI build and nothing was changed.
+
+## STEAMSTUB GAMES
+
+*redirect_skip_steamstub, on by default*
+
+Games wrapped in Valve's SteamStub DRM (e.g. Wolfenstein: Youngblood, many id Tech / Bethesda titles) check the steamclient they load and refuse the import-patched steamclient(64)_ext.dll with "Application load error 3:0000065432". The redirect is a single registry value (ActiveProcess\SteamClientDll[64]), so sc_ext hooks the process launch (CreateProcessInternalW, which CreateProcess, CreateProcessAsUser and ShellExecute all go through): when the exe being launched has a SteamStub ".bind" section, that value points at the original signed steamclient until the game exits, then goes back to the _ext copy. Other games keep the adapters as before.
+
+- Games started through their own launcher: if the launched exe is a plain one in a steamapps folder and another .exe next to it is SteamStub-wrapped, the original steamclient is used too, and kept for a minute after the launcher exits (the game it started loads steamclient after that).
+
+- Games started from their exe (outside Steam): the registry still names the _ext copy, so the game loads it - and sc_ext with it, before SteamStub's check. sc_ext then hands the launch to Steam (a message-only window, "sc_ext_stub_relay", in steam.exe): Steam starts the same exe with the same command line and working folder through the bypass above, and the first process ends before SteamStub can refuse the _ext copy. Steam only accepts it for a SteamStub exe under a steamapps folder, once per exe in 30 s. Log: "redirect: SteamStub exe started outside Steam - Steam starts it again ..." from the game, then Steam's "... was started outside Steam ..." and "... started again by Steam (pid N)". (The game's exe is recognised from the file: once SteamStub runs, its in-memory headers no longer list the .bind section.) SteamStub itself may then restart the game through Steam once more - a short-lived second steam.exe in the log and a second "is SteamStub-wrapped" launch are normal.
+
+- redirect_skip_steamstub=0 turns auto-detection off (and the relay with it).
+
+- redirect_exclude=\<exe names> forces the same for specific exes (e.g. a launcher whose game lives in another folder).
+
+Caveat: a non-SteamStub game started WHILE a bypassed one is running also gets the original steamclient (no adapters) for that session. Log: every launch gets one line - "redirect: \<exe> is SteamStub-wrapped - launching with the original steamclient", "... starts from a folder with SteamStub-wrapped ...", "redirect: launch \<exe> - not SteamStub-wrapped, keeps the _ext steamclient", or "could not read the exe (error N)" - and later "redirect: last bypassed game exited". No line at all for a game launch means the launch was not seen; send the log.
+
+## LIBRARY ART
+
+*fix_library_art.py, bundled in this package root*
+
+Newer titles' library art (grid capsule, detail-page logo/hero) comes up blank on this client: it reads only the old appinfo "library_assets" section (no hash) and builds the legacy hashless CDN URL, which 404s. The real per-asset hash is already in the client's own appinfo under "library_assets_full". This script reads it, downloads each asset from the modern
+
+```
+https://shared.steamstatic.com/store_item_assets/steam/apps/<appid>/<hash>/<name>
+```
+
+path, and writes it into appcache\librarycache\ under the flat names this client expects (\<appid>_library_600x900.jpg, _library_hero.jpg, _logo.png). The client honours pre-placed cache files, so the art then shows.
+
+Run it (needs Python; it reaches the live CDN, so run it on your machine):
+
+```
+python fix_library_art.py "C:\path\to\steam1"
+  --all       every app in appinfo (owned-but-not-installed too), not just
+              your installed/cached library
+  --force     overwrite existing cache files
+  --dry-run   preview without downloading
+```
+
+It only fetches what's missing, so re-run it after installing new games. Restart Steam / refresh the library afterward.
+
+## CHROME://FLAGS
+
+*tools\patch_libcef_flags.py, optional*
+
+Steam's browser runs CEF in Alloy mode, which only serves the chrome:// pages on a fixed list in libcef.dll (accessibility, blob-internals, chrome-urls, credits, gpu, histograms, license, net-internals, version, webrtc-internals, webui-hosts, ...). "flags" is not on it - CEF's limit, not Steam's. The script points the list's "sandbox" entry at a "flags" string already in the DLL (one pointer; chrome://sandbox stops working instead). Needs Python + pefile:
+
+```
+python patch_libcef_flags.py libcef.dll libcef.patched.dll
+```
+
+then, with Steam closed, put the output in place of bin\cef\cef.win7x64\libcef.dll (cef.win7 on 32-bit Windows). Keep the original. Re-run it after swapping CEF files; --undo puts "sandbox" back. chrome://flags may only display under Alloy (what you set there may not be applied at startup - steamwebhelper command-line switches always work). "--only flags,extensions" also adds chrome://extensions, but that page opens without working under Alloy, so it is off by default; --undo removes it again.
+
+## INSTALL
+
+*into your frozen 2023 Steam folder, e.g. ...\steam1*
+
+Back up the originals first. Then copy everything from steam_root\ in:
+
+```
+steam.exe                 original + startup-verify skip + imports sc_ext.dll
+steamclient.dll           original 32-bit client, Authenticode stripped
+                          (this is what Steam itself loads)
+steamclient_ext.dll       original 32-bit client + sc_ext.dll import  (games)
+steamclient64_ext.dll     original 64-bit client + sc_ext64.dll import (games)
+sc_ext.dll / sc_ext64.dll the extension itself
+sc_ext.ini                settings
+```
+
+Optional, not shipped: sc_ext_override.ini in the same folder, same [sc_ext] section. Any key it defines (even with an empty value) takes precedence over sc_ext.ini; keys it does not define come from sc_ext.ini as usual. Meant for development - keep your own settings there so a new package's sc_ext.ini can be copied over without losing them. The log says "config: sc_ext_override.ini present" when it is used. You must also supply, in the same folder:
+
+```
+libzstd.dll               32-bit, from the official zstd release zip
+                          (needed only for ZSTD depot downloads)
+```
+
+How it wires up: steam.exe loads sc_ext.dll at startup; sc_ext repoints the ActiveProcess registry so games load the \*_ext steamclient copies (which pull sc_ext in), while Steam itself uses the plain nosig steamclient.dll. Starting a modern client once rewrites that registry value back — fully reversible.
+
+## NOT INCLUDED
+
+- A newer CEF/Chromium: the web tabs and the overlay browser stay on the 2023 build (a newer steamwebhelper can be dropped in - see NEWER STEAMWEBHELPER).
+
+- Anything that changes the login components.
+
+- Anything that gets around VAC or other anti-cheat checks.
+
+- The Big Picture per-game overlay and the Family Sharing notice in Properties: the 2023 client's dialog resources and code no longer have them.
+
+## REBUILD
+
+**tools\\** — add_import.py, patch_steam_exe.py (regenerate the patched binaries from your own original 2023 DLLs), plus the full sc_ext source and two build scripts:
+
+```
+build_mingw.sh  — llvm-mingw (clang) build; the one used here.
+                  Needs MinHook sources and the Steamworks SDK
+                  1.65a headers in tools\sdk\steam\.
+build.sh        — original zig-cc build (kept for reference).
+```
+
+- sc_ext.dll / sc_ext64.dll import only kernel32 + user32.
+- langstr.h holds the newer client's strings sc_ext uses (made by gen_langstr.py from that client's steamui folder; langmap.txt maps languages to its files).
+- build_mingw.sh stamps a version (\<UTC date>.\<build of that day>, kept in build_number.txt) into version.h and into each DLL's version resource (needs llvm-rc).
+- The -no-browser code is the "-no-browser : show the client's OWN native 'browser disabled' page" section of sc_ext.cpp (ArmNoBrowserUI, steam.exe only).
+
+**steamtest\\** — steamtest32/64.exe + source: probes the client and exercises every adapted interface.
+
+## VERSION
+
+Each DLL carries a version resource (Explorer > Properties > Details: File version, and "built \<time>" in Comments), and the first line sc_ext writes to sc_ext.log in every process says which one is running and from where, e.g.
+
+```
+sc_ext loaded (x86) - version 2026.12.11.1, built 2026-12-11 21:41 UTC - C:\...\sc_ext.dll
+```
+
+so a log shows at a glance whether a new DLL was actually picked up.
