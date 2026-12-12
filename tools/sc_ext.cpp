@@ -3613,6 +3613,52 @@ static void PatchMenuPlayAsk(BYTE* base) {
     FlushInstructionCache(GetCurrentProcess(), p + 7, 1);
     Log("vgui-launch-options: the game menu's Play asks for the launch option (LaunchOption -1)");
 }
+// vgui_eol_countdown_negative : the main window's "Steam will stop running on %OsVer% in
+// %DaysUntilOSEndOfLife% days." button (EOLAlert, steamrootdialog.layout). Both places that set
+// the number (SteamUI 24C0A0 and 24FF30) work it out the same way - whole days from now to the
+// deadline (Windows 7 / 8: 2024-01-01 18:00 UTC), 0 once it has passed:
+//   mov eax,[now]; xor edx,edx; mov byte [ebp-4],1; cmp eax,ecx; jae +0C;
+//   sub ecx,eax; mov eax,C22E4507h; mul ecx; shr edx,10h          (edx = days)
+// With the option on, both call EolDays instead, which goes on counting past the deadline:
+// 1, 0, -1, -2, ... - one less each day at the same time of day.
+static const DWORD* g_eolNow;
+static int __stdcall EolDays(DWORD deadline) {
+    DWORD now = *g_eolNow;
+    if (now < deadline) return (int)((deadline - now) / 86400);
+    return -(int)((now - deadline + 86399) / 86400);
+}
+static void ArmEolCountdownNegative(BYTE* base) {
+    if (!Cfg(L"vgui_eol_countdown_negative", 0)) return;
+    static const BYTE want[27] = { 0xA1, 0, 0, 0, 0, 0x33, 0xD2, 0xC6, 0x45, 0xFC, 0x01, 0x3B, 0xC1, 0x73, 0x0C,
+                                   0x2B, 0xC8, 0xB8, 0x07, 0x45, 0x2E, 0xC2, 0xF7, 0xE1, 0xC1, 0xEA, 0x10 };
+    static const DWORD sites[] = { 0x24C262, 0x25003D };
+    DWORD now = (DWORD)(uintptr_t)(base + 0xD180E0);
+    for (DWORD rva : sites) {
+        BYTE* p = base + rva;
+        for (int i = 0; i < 27; i++)
+            if ((i < 1 || i > 4) && p[i] != want[i]) { Log("eol-countdown: SteamUI+%X differs - the banner stops at 0", rva); return; }
+        if (*(DWORD*)(p + 1) != now) { Log("eol-countdown: SteamUI+%X reads another clock - the banner stops at 0", rva); return; }
+    }
+    g_eolNow = (const DWORD*)(uintptr_t)now;
+    int done = 0;
+    for (DWORD rva : sites) {
+        BYTE* p = base + rva;
+        BYTE n[27];
+        n[0] = 0xC6; n[1] = 0x45; n[2] = 0xFC; n[3] = 0x01;          // mov byte [ebp-4],1 (kept: the banner shows)
+        n[4] = 0x51;                                                   // push ecx (the deadline)
+        n[5] = 0xE8; *(int32_t*)(n + 6) = (int32_t)((BYTE*)&EolDays - (p + 10));   // call EolDays
+        n[10] = 0x8B; n[11] = 0xD0;                                    // mov edx,eax
+        for (int i = 12; i < 27; i++) n[i] = 0x90;
+        DWORD old;
+        if (!VirtualProtect(p, 27, PAGE_EXECUTE_READWRITE, &old)) continue;
+        CopyMemory(p, n, 27);
+        VirtualProtect(p, 27, old, &old);
+        FlushInstructionCache(GetCurrentProcess(), p, 27);
+        done++;
+    }
+    if (done == 2) Log("eol-countdown: ON - the end-of-support banner counts on past 0 (today: %d)", EolDays(0x6592FDA0));
+    else Log("eol-countdown: only %d of 2 places changed", done);
+}
 static void ArmVguiLaunchOptions(BYTE* base) {
     if (!g_vguiLaunchOpts || !CheckUiTable(base)) return;
     LoArm(base);
@@ -15836,6 +15882,7 @@ static void OnSteamUI(BYTE* base) {
     ArmFriendsMenuInvisible(base);    // Invisible in the main window Friends menu
     ArmDpiScalingOption(base);        // Settings > Interface DPI scaling checkbox on Windows 7
     ArmVguiSettingsPages(base);       // Settings: classic Voice page + classic In-Game page
+    ArmEolCountdownNegative(base);    // end-of-support banner counts below 0, if asked for
     if (!Cfg(L"steamui_api_version", 1)) return;
     g_uiApi = FindSteamUIApiConstant(base);
     if (!g_uiApi) return;

@@ -102,6 +102,8 @@ Options marked "NOT in the original client" add something no Valve client had; t
 
 - Shortcut icons without the arrow (vgui_shortcut_icon_no_overlay=0)
 
+- End-of-support banner counts below 0 (vgui_eol_countdown_negative=0)
+
 - Crashes to Windows Error Reporting (crash_wer=0)
 
 **Diagnostics (sc_ext.log)**
@@ -618,6 +620,12 @@ Off: vgui_library_folders=0.  Log: "vgui-library-folders: ..." lines.
 
 A non-Steam shortcut whose icon was chosen from an .exe (Properties > Shortcut > Choose Icon...) shows that icon with the Windows shortcut arrow: the 2020 and 2023 clients both ask the surface (vgui2_s GetIconImageForFullPath) for it with the link-overlay flag (SHGFI_LINKOVERLAY), while a shortcut's own exe, or an image file (.tga / .png), comes without it. vgui_shortcut_icon_no_overlay=1 clears that flag (one "push 1" -> "push 0" in SteamUI's shortcut-icon routine, checked before patching), so the chosen icon shows plain in the game list, the details header and the Shortcut tab. Log: "shortcut-icon-overlay: ON ...".
 
+## END-OF-SUPPORT BANNER BELOW 0
+
+*vgui_eol_countdown_negative, off by default; NOT in the original client*
+
+On Windows 7 and 8 (and with -pretendeol-w7 / -w8) the main window's title bar has the button "Steam will stop running on \<OS> in \<N> days." (EOLAlert in steamrootdialog.layout, #Steam_EOLAlert). SteamUI works N out as whole days until the deadline - 2024-01-01 18:00 UTC for Windows 7 / 8 - and stops at 0 once it has passed, so the button has read "in 0 days" ever since. vgui_eol_countdown_negative=1 lets it go on counting: 1, 0, -1, -2, ... - one less every day at the same time of day, e.g. "in -1076 days". Both places in SteamUI that set the number (the main window's setup and its support-alert update) are changed, after checking their bytes; nothing else about the button changes (when it shows, its text, the page it opens). Only the VGui main window has this button. Log: "eol-countdown: ON - ... (today: \<N>)".
+
 ## VGUI GAME PROPERTIES
 
 *vgui_properties, on by default with -vgui; work in progress*
@@ -770,7 +778,8 @@ How it wires up: steam.exe loads sc_ext.dll at startup; sc_ext repoints the Acti
 
 ```
 build_mingw.sh  — llvm-mingw (clang) build; the one used here.
-                  Needs MinHook sources and the Steamworks SDK
+                  Needs MinHook sources (licence: THIRD_PARTY_NOTICES.txt)
+                  and the Steamworks SDK
                   1.65a headers in tools\sdk\steam\.
 build.sh        — original zig-cc build (kept for reference).
 ```
@@ -781,6 +790,12 @@ build.sh        — original zig-cc build (kept for reference).
 - The -no-browser code is the "-no-browser : show the client's OWN native 'browser disabled' page" section of sc_ext.cpp (ArmNoBrowserUI, steam.exe only).
 
 **steamtest\\** — steamtest32/64.exe + source: probes the client and exercises every adapted interface.
+
+## THIRD-PARTY NOTICES
+
+*THIRD_PARTY_NOTICES.txt, next to this file*
+
+sc_ext.dll and sc_ext64.dll are built with MinHook by Tsuda Kageyu, which includes the Hacker Disassembler Engine (HDE32/HDE64) by Vyacheslav Patkov. Both are under BSD 2-clause licences, whose full text, as the licence requires, is in THIRD_PARTY_NOTICES.txt. Keep that file with the DLLs when passing them on.
 
 ## VERSION
 
