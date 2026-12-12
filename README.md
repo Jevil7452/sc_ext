@@ -1,17 +1,36 @@
-# Steam Client Extensions - TEMPORARY README
-A project that restores VGui and brings in the latest APIs for the 2023-07-10 Steam client.
+# Steam Client Extensions - For a better client
+A project targeting the 2023-07-10 Steam client with 2 primary goals:
+- Bring it up to modern standards by implementing Steam API v023 and other surrounding APIs/features
+- Restore the more performant and customizable VGui interface
+
+Rebuilt based on old code and leftover layout files, with selected newer/older/custom features hand-picked and added.
 
 Enable Watch > Custom > Releases to know when a new release comes out.
 
-A proper README will come once the project is finished.
+# Features and other notes
+
+See README1.MD in this repo for detailed info.
 
 # Installation
 
-1. Install the 2023-07-10 Steam client and prevent it from updating itself.
-2. Log in as usual
-3. Download the latest sc_ext_package.zip from the Releases and overwrite the files.
-4. Additionally, edit package\steam_client_win32.manifest and blank out the version entry.
-5. Optionally, extract the contents of CEF 126.7z into bin\cef\cef.win7x64
+The installation can be split into four primary steps. Steps X-X: Installation of the Steam client, steps Y-Y: Installation of SCE, 
+
+1. Install the 2023-07-10 Steam client
+I recommend doing this in another folder. You may copy steam.exe from your current Steam client, then run it with the following flags to get Steam to download the old client:
+`-forcesteamupdate -forcepackagedownload -overridepackageurl http://web.archive.org/web/20230711162631if_/media.steampowered.com/client -exitsteam`
+2. Block updates
+Create a steam.cfg file with the following content:
+```
+BootStrapperInhibitAll=enable
+```
+3. Start the client and log in normally one time.
+The non-React Login dialog doesn't function, and for the time being, it is left intentionally non-functional.
+4. Download the latest sc_ext_package.zip from the Releases in this repo, and extract its steam_root contents into the folder where you installed the 2023-07-10 Steam client, overriding all of the contents of the folder
+5. Download the latest Win32 version of libzstd.dll from https://github.com/meta/zstd/releases and place it in the folder.
+This is required for ZSTD downloads to work.
+6. Take a look at the extrafiles folder in this repo for some extra files you may wish to install.
+(list of files goes here)
+7. Create a sc_ext_override.ini file in the root of Steam's folder and refer to the Configuration section to find out how to use it.
 
 # Updating 
 
@@ -19,18 +38,17 @@ Download the latest sc_ext_package.zip and replace all of the files.
 
 # Configuration 
 
-Read sc_ext.ini to know what all the settings are and what they do.
+All of the settings are explained within sc_ext.ini. This section will have explanations and visuals later, with a GUI Config Tool planned as well.
 
-Create a new file called sc_ext_override.ini to actually configure them.
+Due to the nature of the development, settings in sc_ext.ini will get updated often, with the entire file getting updated afterwards. To prevent your changes from being lost, make edits in sc_ext_override.ini, by copying the key you want to set and setting it to your desired value there.
 
 Example:
 ```[sc_ext]
 force_args=-vgui -nofriendsui -dev -forcevguimarketing
-universe_label=Public
-vgui_library_software_art=1
-vgui_library_video_art=1
+
+[locale]
+achievement_progress=Postęp: %current% z %target%
 ```
-This will not be required once developement concludes.
 
 # Bugs 
 
@@ -38,20 +56,10 @@ Report them here in the Issues tab. Send the game if it is relevant, however if 
 
 You can also DM me on Discord (`krisskross1225#0`) however this option is NOT recommended.
 
-# Source Code
-
-For the time being, it's within the Tools folder of sc_ext_package.zip.
-
 # Roadmap
 
-Currently, pretty much all of the VGui dialogs, and the Downloads page have been restored. The VGui Game library is in a mostly functional state, however some more things need to be added.
-
-After that, features such as the -no-browser flag will be restored, however most likely as a config flag inside of sc_ext.ini. 
-
-Some other potential changes might be made too.
-
-However, the VGui Login Dialog will NOT be restored.
+As far as I am aware, most, if not all of VGui has been restored to the state it has been in the 2020 Steam client. Some features from older/newer clients, and even some custom features, will be handpicked and added as well.
 
 # AI Disclosure 
 
-Everything you see here in the repo apart from this README has been created with the help of AI. A proper human written README will come once the project is considered mostly finished.
+Every piece of code has been created using AI. However, no change made by the AI is left untested before being released.
