@@ -113,6 +113,12 @@ You can also DM me on Discord (`krisskross1225#0`) however this option is NOT re
 
 As far as I am aware, most, if not all of VGui has been restored to the state it has been in the 2020 Steam client. Some features from older/newer clients, and even some custom features, will be handpicked and added as well.
 
+# Credits
+
+The following people's work was used here:
+tsudakageyu/minhook - MinHook, licensed under BSD 2-clause.
+Valve Corporation - Steamworks SDK Headers, client files modified later on, CEF build.
+
 # AI Disclosure 
 
 Every piece of code has been created using AI. However, no change made by the AI is left untested before being released.
