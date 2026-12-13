@@ -109,6 +109,12 @@ Report them here in the Issues tab. Send the game if it is relevant, however if 
 
 You can also DM me on Discord (`krisskross1225#0`) however this option is NOT recommended.
 
+# VAC and known issues.
+
+The project's safety with VAC-enabled servers, or other anti-cheats, is not guaranteed. I would not recommend joining VAC protected servers or a game protected by anti-cheat solution's server.
+
+CS2 will refuse to launch unless -insecure is passed to its command line flags. This will not be fixed, it is an intentional design of CS2.
+
 # Roadmap
 
 As far as I am aware, most, if not all of VGui has been restored to the state it has been in the 2020 Steam client. Some features from older/newer clients, and even some custom features, will be handpicked and added as well.
