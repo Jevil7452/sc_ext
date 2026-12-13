@@ -10610,6 +10610,165 @@ static void LibHookFilter(BYTE* nav) {
     *(void**)(nav + kNavFilterButton) = b;
     Log("vgui-library: filter button %s connected", P(b).s);
 }
+// ---- the filter menu's Tools item, and the Library tab's menu --------------------------------
+// The navigator's filter-menu builder (4E93E0) makes both the filter button's menu (a new Menu)
+// and, given a SuperNav label, the menu under a tab - 2020's made the Library tab's that way
+// (its label had the "rebuild on show" flag at +138h and sat at navigator +2E0h, passed in by the
+// builder's wrapper). 2020's list ended "... owners | Tools (n) | Downloads | Hidden (n)":
+// Tools was SetFilterPanel page 5, a separate ToolsPage (CGamesPage_List of k_EAppType_Tool).
+// 2023 dropped the item and that page but left the rest:
+//   - the builder still puts two dividers where Tools was (4EA3CD and 4EA3D9 for a Menu,
+//     4EA3F1 and 4EA408 for a tab), and still counts tools ([ebp-0E0h], the counts at -0F0h +10h)
+//   - the shared filter (CAppFilter, 4CB3C0) still has a tools type: flag 20h passes apps whose
+//     IsTool (CSteamApp slot ECh) is set
+//   - the apply routine (4E8630) only keeps a type the menu still offers as the navigator's
+//     current type (+258h, table 4E87A8: 20h is not one), and the button text (4E4B40) has no
+//     words for 20h
+// So: a jump at each second divider adds "Tools (n)" - SetFilterPanel {page 2, filter_flags 20h},
+// the games page with the tools type, which is what 2020's ToolsPage showed - in front of it;
+// the apply table keeps 20h; the button reads "Tools" for it (#steam_library_tools, still in
+// 2023's language files).
+// The Library tab: 2023's label (navigator +2BCh) gets Home / Collections | Downloads (4EA680),
+// and the wrapper passes +2A8h, which 2023 leaves empty. vgui_library_tab_filters puts 2020's
+// back: the label gets the flag, and the wrapper hands the builder the label.
+static const DWORD RVA_UI_NavFilterBuilder = 0x4E93E0, RVA_UI_NavFilterKv = 0x4E4880, RVA_UI_NavFilterText = 0x4E4B40,
+                   RVA_UI_NavLibTabMenu = 0x4EA680, RVA_UI_MenuGetItem = 0x7D9950, RVA_UI_PanelSetStyleName = 0x7C9180;
+static const int   kNavFilterBtn = 0x27C, kNavFilterExtra = 0x2E8, kLabelSubMenu = 0x134, kLabelRebuild = 0x138,
+                   kNavLibraryLabel2 = 0x2BC, kNavCurPageId2 = 0x214;   // (as kNavLibraryLabel / kNavCurPageId below)
+static bool g_libTabFilters;      // vgui_library_tab_filters
+extern "C" DWORD g_libToolsRetA __asm__("g_libToolsRetA");
+extern "C" DWORD g_libToolsRetB __asm__("g_libToolsRetB");
+DWORD g_libToolsRetA, g_libToolsRetB;
+extern "C" void __cdecl LibToolsItem(void* menu, BYTE* label, BYTE* frame) __asm__("LibToolsItem");
+extern "C" void __cdecl LibToolsItem(void* menu, BYTE* label, BYTE* frame) {
+    int n = *(int*)(frame - 0xE0);
+    void* target = *(void**)(frame + 0x14);
+    void* loc = ((Getter_t)UiF(F_LocalizeGetter))();
+    const char* w = loc ? ((const char* (__thiscall*)(void*, const char*))VSLOT(loc, 0x54))(loc, "#steam_library_tools") : nullptr;
+    char text[300];
+    lstrcpynA(text, w && *w ? w : "Tools", 256);
+    wsprintfA(text + lstrlenA(text), " (%d)", n);
+    void* kv = ((void* (__cdecl*)(int, int, const char*))(g_uiBase + RVA_UI_NavFilterKv))(kNavPageGames, 0x20, "");
+    if (!kv) return;
+    if (menu) {
+        ((int (__thiscall*)(void*, const char*, const char*, void*, void*, void*))VSLOT(menu, 0x220))(menu, "filter_tools", text, kv, target, nullptr);
+    } else if (label) {
+        void* sub = *(void**)(label + kLabelSubMenu);
+        if (!sub) return;
+        int id = ((int (__thiscall*)(void*, const char*, void*, void*, void*))VSLOT(sub, 0x214))(sub, text, kv, target, nullptr);
+        void* item = ((void* (__thiscall*)(void*, int))(g_uiBase + RVA_UI_MenuGetItem))(sub, id);
+        if (item) ((void (__thiscall*)(void*, const char*))(g_uiBase + RVA_UI_PanelSetStyleName))(item, "SuperNavMenuItem");
+    }
+}
+// at 4EA3D9 (a Menu; esi = the menu): the item, then the builder's own second divider
+extern "C" __attribute__((naked)) void LibToolsStubA() {
+    __asm__ volatile(
+        "pushal\n\t"
+        "pushl %ebp\n\t"
+        "pushl $0\n\t"
+        "pushl %esi\n\t"
+        "calll LibToolsItem\n\t"
+        "addl $12, %esp\n\t"
+        "popal\n\t"
+        "movl (%esi), %eax\n\t"
+        "movl %esi, %ecx\n\t"
+        "pushl $0\n\t"
+        "jmpl *g_libToolsRetA\n\t");
+}
+// at 4EA3FC (a tab; edi = the label)
+extern "C" __attribute__((naked)) void LibToolsStubB() {
+    __asm__ volatile(
+        "pushal\n\t"
+        "pushl %ebp\n\t"
+        "pushl %edi\n\t"
+        "pushl $0\n\t"
+        "calll LibToolsItem\n\t"
+        "addl $12, %esp\n\t"
+        "popal\n\t"
+        "movl 0x134(%edi), %ecx\n\t"
+        "jmpl *g_libToolsRetB\n\t");
+}
+using NavFilterText_t = void (__cdecl*)(void*, void*, int, int, const char*, wchar_t*, int);
+static NavFilterText_t g_navFilterTextOrig;
+static void __cdecl NavFilterText_Hook(void* nav, void* button, int page, int flags, const char* tag, wchar_t* out, int cb) {
+    if (page != kNavPageGames || flags != 0x20 || !button) { g_navFilterTextOrig(nav, button, page, flags, tag, out, cb); return; }
+    if (out && cb >= 2) out[0] = 0;
+    ((void (__thiscall*)(void*, const char*, int))VSLOT(button, 0x20C))(button, "#steam_library_tools", 1);
+    void* loc = ((Getter_t)UiF(F_LocalizeGetter))();
+    if (loc && out && nav) {
+        void* vars = ((void* (__thiscall*)(void*))VSLOT(nav, 0x1B4))(nav);
+        ((void (__thiscall*)(void*, wchar_t*, int, const char*, void*))VSLOT(loc, 0x1C))(loc, out, cb, "#steam_library_tools", vars);
+    }
+}
+using NavBuildMenu_t = void (__fastcall*)(BYTE*, void*, int);
+static NavBuildMenu_t g_navBuildMenuOrig;
+static void NavLibTabBuild(BYTE* nav) {
+    BYTE* label = *(BYTE**)(nav + kNavLibraryLabel2);
+    if (!label) return;
+    ((void (__cdecl*)(void*, void*, int, void*, int, void*))(g_uiBase + RVA_UI_NavFilterBuilder))
+        (label, *(void**)(nav + kNavFilterBtn), *(int*)(nav + kNavCurPageId2), nav, 0, *(void**)(nav + kNavFilterExtra));
+}
+static void __fastcall NavBuildMenu_Hook(BYTE* nav, void* edx, int newMenu) {
+    if (!newMenu && g_libTabFilters && nav && *(BYTE**)(nav + kNavLibraryLabel2)) { NavLibTabBuild(nav); return; }
+    g_navBuildMenuOrig(nav, edx, newMenu);
+}
+using NavLibTabMenu_t = void (__fastcall*)(BYTE*, void*);
+static NavLibTabMenu_t g_navLibTabMenuOrig;
+static void __fastcall NavLibTabMenu_Hook(BYTE* nav, void* edx) {
+    g_navLibTabMenuOrig(nav, edx);
+    BYTE* label = nav ? *(BYTE**)(nav + kNavLibraryLabel2) : nullptr;
+    if (!label) return;
+    label[kLabelRebuild] = 1;             // rebuilt each time the menu opens (the wrapper -> the builder)
+    NavLibTabBuild(nav);
+    static bool logged;
+    if (!logged) { logged = true; Log("vgui-library: the Library tab's menu lists the library filters (as 2020)"); }
+}
+static void ArmLibToolsFilter(BYTE* base) {
+    BYTE* a = base + 0x4EA3D9; BYTE* b = base + 0x4EA3FC;
+    static const BYTE wa[] = { 0x8B, 0x06, 0x8B, 0xCE, 0x6A, 0x00, 0xEB, 0x2C };     // mov eax,[esi]; mov ecx,esi; push 0; jmp 4EA40D
+    static const BYTE wb[] = { 0x8B, 0x8F, 0x34, 0x01, 0x00, 0x00 };                 // mov ecx,[edi+134h]
+    static const BYTE wc[] = { 0x8D, 0x85, 0x10, 0xFF, 0xFF, 0xFF, 0x50, 0x6A, 0x01, 0xE8 };   // the counts at [ebp-0F0h] (4E94ED)
+    static const BYTE wd[] = { 0x55, 0x8B, 0xEC, 0x8B, 0x55, 0x1C, 0x33, 0xC0 };     // the text routine
+    bool ok = !memcmp(a, wa, sizeof(wa)) && !memcmp(b, wb, sizeof(wb)) && !memcmp(base + 0x4E94ED, wc, 7) &&
+              base[0x4EA3CD] == 0x8B && base[0x4EA3D3] == 0xFF && base[0x4EA3F6] == 0xFF && base[0x4EA40D] == 0xFF &&
+              *(DWORD*)(base + 0x4EA3F2) == (DWORD)(uintptr_t)(base + 0xAC182C) &&            // "SuperNavMenuDivider"
+              !memcmp(base + RVA_UI_NavFilterText, wd, sizeof(wd)) && base[0x4E87A8 + 0x1F] == 1 && base[0x4E87A8] == 0 &&
+              base[0x4E8696] == 0x0F && *(DWORD*)(base + 0x4E8699) == (DWORD)(uintptr_t)(base + 0x4E87A8) &&
+              base[0x2738AB] == 0xFF && base[0x2738AC] == 0x43 && base[0x2738AD] == 0x10 &&       // the counter: inc [ebx+10h] for IsTool
+              *(DWORD*)(base + 0x2738A1) == 0xEC &&
+              base[0x4CB56E] == 0x8B && base[0x4CB570] == 0xC1 && base[0x4CB572] == 0x05;          // the filter: IsTool -> flag 20h (shr 5)
+    if (!ok) { Log("vgui-library: filter menu code differs - no Tools filter"); return; }
+    if (!Hook(base + RVA_UI_NavFilterText, (void*)&NavFilterText_Hook, (void**)&g_navFilterTextOrig, "navigator filter text") ||
+        MH_EnableHook(base + RVA_UI_NavFilterText) != MH_OK) { Log("vgui-library: filter text hook failed - no Tools filter"); return; }
+    g_libToolsRetA = (DWORD)(uintptr_t)(base + 0x4EA40D);
+    g_libToolsRetB = (DWORD)(uintptr_t)(base + 0x4EA402);
+    BYTE pa[8], pb[6];
+    pa[0] = 0xE9; *(int32_t*)(pa + 1) = (int32_t)((BYTE*)&LibToolsStubA - (a + 5)); pa[5] = pa[6] = pa[7] = 0x90;
+    pb[0] = 0xE9; *(int32_t*)(pb + 1) = (int32_t)((BYTE*)&LibToolsStubB - (b + 5)); pb[5] = 0x90;
+    static const BYTE one = 1, zero = 0;
+    if (!PatchBytes(a, wa, pa, 8, "vgui-library tools item (menu)") || !PatchBytes(b, wb, pb, 6, "vgui-library tools item (tab)") ||
+        !PatchBytes(base + 0x4E87A8 + 0x1F, &one, &zero, 1, "vgui-library tools type")) return;
+    FlushInstructionCache(GetCurrentProcess(), base + 0x4E8000, 0x3000);
+    Log("vgui-library: the filter menu has Tools again (filter type 20h)");
+}
+static void ArmLibTabFilters(BYTE* base) {
+    g_libTabFilters = Cfg(L"vgui_library_tab_filters", 1) != 0;
+    if (!g_libTabFilters) return;
+    static const BYTE wm[] = { 0x56, 0x8B, 0xF1, 0x8B, 0x8E, 0xBC, 0x02, 0x00, 0x00, 0xE8 };
+    static const BYTE wb[] = { 0x55, 0x8B, 0xEC, 0x81, 0xEC, 0x78, 0x05, 0x00, 0x00, 0x33, 0xC0, 0x56, 0x57 };
+    bool ok = !memcmp(base + RVA_UI_NavLibTabMenu, wm, sizeof(wm)) && !memcmp(base + RVA_UI_NavFilterBuilder, wb, sizeof(wb)) &&
+              *(int*)(base + 0x4E93CF + 1) == (int)(RVA_UI_NavFilterBuilder - (0x4E93CF + 5)) &&
+              base[0x4E7217] == 0x38 && base[0x4E7218] == 0x86 && *(DWORD*)(base + 0x4E7219) == (DWORD)kLabelRebuild &&   // the label: cmp [esi+138h],al -> wrapper
+              *(int*)(base + 0x4E7228) == (int)(RVA_UI_NavBuildFilterMenu - (0x4E7227 + 5)) &&
+              base[0x4E9426] == 0xE8;                                                             // the builder empties the label's menu first
+    if (!ok) { g_libTabFilters = false; Log("vgui-library: Library tab menu code differs - it keeps Home / Collections"); return; }
+    bool h1 = Hook(base + RVA_UI_NavBuildFilterMenu, (void*)&NavBuildMenu_Hook, (void**)&g_navBuildMenuOrig, "navigator filter menu") &&
+              MH_EnableHook(base + RVA_UI_NavBuildFilterMenu) == MH_OK;
+    bool h2 = h1 && Hook(base + RVA_UI_NavLibTabMenu, (void*)&NavLibTabMenu_Hook, (void**)&g_navLibTabMenuOrig, "navigator Library tab menu") &&
+              MH_EnableHook(base + RVA_UI_NavLibTabMenu) == MH_OK;
+    if (!h2) { g_libTabFilters = false; Log("vgui-library: Library tab menu hook failed - it keeps Home / Collections"); return; }
+    Log("vgui-library: Library tab menu - the library filters (vgui_library_tab_filters)");
+}
 static void LibLvHookButtons(BYTE* nav);
 static void LibHookSearch(BYTE* nav) {
     LibHookFilter(nav);
@@ -13183,6 +13342,8 @@ static void ArmVguiLibrary(BYTE* base) {
     v[8]  = (void*)&LibI_SetFilter; v[9] = (void*)&LibI_Arg2;     v[10] = (void*)&LibI_Fn28;         v[11] = (void*)&LibI_Fn2C;
     v[12] = (void*)&LibI_Null;    v[13] = (void*)&LibI_NoArg;     v[14] = (void*)&LibI_NoArg;        v[15] = (void*)&LibI_NoArg;
     if (!NavHookInstall(base)) return;
+    ArmLibToolsFilter(base);              // Tools in the filter menu
+    ArmLibTabFilters(base);               // the Library tab's menu = the filter menu (vgui_library_tab_filters)
     g_libColOk = LibColumnCheck(base);
     g_libArtOk = LibArtCheck(base);
     g_libWelOk = LibWelcomeCheck(base);
