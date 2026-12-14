@@ -108,6 +108,8 @@ My personal recommendations for some settings:
 
 Report them here in the Issues tab. Send the game if it is relevant, however if it is not a free game you'll most likely want to also upload the log file. Delete the old file and let it create a new one, reproduce the bug and upload it here.
 
+If a game fails at startup, it's worth trying to add it to `redirect_exclude` in sc_ext_override.ini or/and `no_browser_game_browser_override_*` if using no_browser=1, before assuming the game won't work at all. Even if you manage to get it working, create an issue anyways, so it can get added as a default setting.
+
 You can also DM me on Discord (`krisskross1225#0`) however this option is NOT recommended.
 
 # VAC and known issues.
