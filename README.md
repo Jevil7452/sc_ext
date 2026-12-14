@@ -43,6 +43,7 @@ This is required for ZSTD downloads to work.
 * friends\FriendsDialog.res - adds a Maximize button to the Friends dialog
 * package\steam_client_win32.manifest - removes the version number from the manifest so some features can continue working
 * resource\layout\screenshotmanager.layout - disables smooth scrolling in the screenshot manager
+* resource\layout\uinavigatorpanel.layout - corrects a misalignment between the game library and the search box
 * resource\menus\steam.menu - reveals the OS X-exclusive Window menu
 * steam.cfg - a steam.cfg to block updates, the same one whose creation is described above
 
@@ -114,6 +115,8 @@ You can also DM me on Discord (`krisskross1225#0`) however this option is NOT re
 The project's safety with VAC-enabled servers, or other anti-cheats, is not guaranteed. I would not recommend joining VAC protected servers or a game protected by anti-cheat solution's server.
 
 CS2 will refuse to launch unless -insecure is passed to its command line flags. This will not be fixed, it is an intentional design of CS2.
+
+Any anti-cheat system that checks the integrity of files will most likely flag the modified steamclient.
 
 # Roadmap
 
