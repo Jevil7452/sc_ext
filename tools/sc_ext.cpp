@@ -15068,7 +15068,9 @@ static const DWORD FUI_RVA_SetChecked   = 0x1DC670;
 static LONG g_doneFriendsUI;
 static bool g_fuiInvisible;
 
+static bool g_fuiHideWebTips;     // vgui_friends_hide_web_popups (ArmFriendsWebTips)
 static void SetupVguiFriendsInvisible() {
+    g_fuiHideWebTips = Cfg(L"vgui_friends_hide_web_popups", 0) != 0;
     g_fuiInvisible = Cfg(L"vgui_friends_invisible", 1) != 0;
     if (g_fuiInvisible) Log("vgui-friends-invisible: requested");
     // the overlay's Friends window is the same friendsui.dll, in GameOverlayUI.exe
@@ -15082,6 +15084,61 @@ static bool FuiBytes(BYTE* at, const BYTE* expect, int n) {
     return true;
 }
 
+// vgui_friends_hide_web_popups : the VGui friends list's web pop-ups - a friend's mini profile on
+// hover (friendsui 690B0: "miniprofile/%d?client=1&status=%d") and an emoticon's preview in the
+// emoticon list (A5C30: "economy/emoticonhover/%s?client=1&l=%s"). Both are plain tooltips whose
+// text is a community URL; the tooltip window (friendsui 1F8290, its SetText) shows a text that
+// starts with http:// or https:// in a web control ("TooltipHTML": opens the URL, hides the text
+// label, and waits - +195h stays 0 - for the page to load and size itself before it shows).
+// With Steam's -no-browser that page never loads, so the window never shows: that is why the
+// pop-ups are gone there. With the option on, the window takes the same path without opening the
+// URL - the label and the web control are hidden and it keeps waiting - so nothing pops up, while
+// the browser stays on everywhere else. Plain-text tooltips are not touched. Not in any client
+// (VGui clients before these web tooltips had no pop-up there at all); off by default.
+static const DWORD FUI_RVA_TipSetText = 0x1F8290;
+static LONG g_doneFuiWebTips;
+using FuiTipSetText_t = void (__fastcall*)(BYTE*, void*, const char*, const char*, int, int);
+static FuiTipSetText_t g_fuiTipSetTextOrig;
+static bool FuiIsWebUrl(const char* t) {
+    static const char* pre[] = { "http://", "https://" };
+    for (const char* p : pre) {
+        int i = 0;
+        while (p[i] && t[i] && (t[i] | 0x20) == p[i]) i++;
+        if (!p[i]) return true;
+    }
+    return false;
+}
+static void __fastcall FuiTipSetText_Hook(BYTE* w, void* edx, const char* head, const char* text, int f1, int f2) {
+    if (w && w[0x194] && text && FuiIsWebUrl(text)) {
+        BYTE* parts[3] = { *(BYTE**)(w + 0x178), *(BYTE**)(w + 0x17C), *(BYTE**)(w + 0x184) };   // label, headline, web control
+        for (BYTE* p : parts)
+            if (p) ((void (__thiscall*)(void*, bool))VSLOT(p, 0x1C))(p, false);
+        w[0x195] = 0;
+        static LONG logged;
+        if (!InterlockedExchange(&logged, 1)) Log("vgui-friends: web pop-up not shown (%.60s...)", text);
+        return;
+    }
+    g_fuiTipSetTextOrig(w, edx, head, text, f1, f2);
+}
+static void ArmFriendsWebTips(BYTE* base) {
+    if (!g_fuiHideWebTips || InterlockedExchange(&g_doneFuiWebTips, 1)) return;
+    static const BYTE kStart[22] = { 0x55, 0x8B, 0xEC, 0x53, 0x8B, 0x5D, 0x0C, 0x56, 0x57, 0x8B, 0xF9, 0x6A, 0x01, 0x53,
+                                     0x8B, 0x8F, 0x78, 0x01, 0x00, 0x00, 0x8B, 0x01 };          // ebx = text; label at +178h
+    static const BYTE kHtmlOk[7]  = { 0x80, 0xBF, 0x94, 0x01, 0x00, 0x00, 0x00 };              // cmp byte [edi+194h],0
+    static const BYTE kWait[7]    = { 0xC6, 0x87, 0x95, 0x01, 0x00, 0x00, 0x00 };              // mov byte [edi+195h],0
+    BYTE* f = base + FUI_RVA_TipSetText;
+    if (!FuiBytes(f, kStart, 22) || !FuiBytes(base + 0x1F8365, kHtmlOk, 7) || !FuiBytes(base + 0x1F8489, kWait, 7) ||
+        base[0x1F83C0] != 0x68 || *(DWORD*)(base + 0x1F83C1) != (DWORD)(uintptr_t)(base + 0x3FF444)) {   // push "TooltipHTML"
+        Log("vgui-friends: friendsui.dll's tooltip window differs - web pop-ups left alone");
+        return;
+    }
+    if (lstrcmpA((const char*)(base + 0x3FF444), "TooltipHTML") != 0) { Log("vgui-friends: friendsui.dll's tooltip window differs - web pop-ups left alone"); return; }
+    if (!Hook(f, (void*)&FuiTipSetText_Hook, (void**)&g_fuiTipSetTextOrig, "friendsui tooltip SetText") || MH_EnableHook(f) != MH_OK) {
+        Log("vgui-friends: tooltip hook failed - web pop-ups left alone");
+        return;
+    }
+    Log("vgui-friends: web pop-ups (mini profiles, emoticon previews) hidden - the browser stays on");
+}
 static void ArmFriendsInvisible(BYTE* base) {
     if (!g_fuiInvisible) return;
     if (InterlockedExchange(&g_doneFriendsUI, 1)) return;
@@ -17536,7 +17593,7 @@ static VOID CALLBACK DllNotification(ULONG reason, const DLL_NOTIF_DATA* d, PVOI
     if (reason != 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */ || !d) return;
 #if !SC_X64
     if (g_isOverlay) {   // overlay process: only the friendsui patch and the CEF command translation
-        if (NameIs(d->BaseDllName, L"friendsui.dll")) ArmFriendsInvisible((BYTE*)d->DllBase);
+        if (NameIs(d->BaseDllName, L"friendsui.dll")) { ArmFriendsInvisible((BYTE*)d->DllBase); ArmFriendsWebTips((BYTE*)d->DllBase); }
         if (NameIs(d->BaseDllName, L"chromehtml.dll")) { OnChromeHtml((BYTE*)d->DllBase); EnableAll(); }
         return;
     }
@@ -17550,7 +17607,7 @@ static VOID CALLBACK DllNotification(ULONG reason, const DLL_NOTIF_DATA* d, PVOI
 #if !SC_X64
     if (NameIs(d->BaseDllName, L"steamui.dll")) { OnSteamUI((BYTE*)d->DllBase); any = true; }
     if (g_isSteam && NameIs(d->BaseDllName, L"chromehtml.dll")) { OnChromeHtml((BYTE*)d->DllBase); any = true; }
-    if ((g_isSteam || g_isOverlay) && NameIs(d->BaseDllName, L"friendsui.dll")) ArmFriendsInvisible((BYTE*)d->DllBase);
+    if ((g_isSteam || g_isOverlay) && NameIs(d->BaseDllName, L"friendsui.dll")) { ArmFriendsInvisible((BYTE*)d->DllBase); ArmFriendsWebTips((BYTE*)d->DllBase); }
     if (g_isSteam && NameIs(d->BaseDllName, L"serverbrowser.dll")) ArmJoinLogServerBrowser((BYTE*)d->DllBase);
 #endif
     if (any) EnableAll();
@@ -17794,7 +17851,7 @@ static void Init() {
         SetupVguiFriendsInvisible();
         auto reg = (LdrRegisterDllNotification_t)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "LdrRegisterDllNotification");
         LONG st = reg ? reg(0, DllNotification, nullptr, &g_notifCookie) : -1;
-        if (BYTE* fu = FindModule(L"friendsui.dll")) ArmFriendsInvisible(fu);
+        if (BYTE* fu = FindModule(L"friendsui.dll")) { ArmFriendsInvisible(fu); ArmFriendsWebTips(fu); }
         if (BYTE* ch = FindModule(L"chromehtml.dll")) { OnChromeHtml(ch); EnableAll(); }
         Log("overlay: waiting for friendsui.dll / chromehtml.dll (notification %s)", st == 0 ? "ok" : "FAILED");
         return;
@@ -17843,7 +17900,7 @@ static void Init() {
     if (g_isSteam)
         if (BYTE* ch = FindModule(L"chromehtml.dll")) OnChromeHtml(ch);
     if (g_isSteam)
-        if (BYTE* fu = FindModule(L"friendsui.dll")) ArmFriendsInvisible(fu);
+        if (BYTE* fu = FindModule(L"friendsui.dll")) { ArmFriendsInvisible(fu); ArmFriendsWebTips(fu); }
 #endif
     if (!g_doneSteamclient || (g_isSteam && g_forcedCount && !g_doneTier0) || g_isSteam) {
         auto reg = (LdrRegisterDllNotification_t)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "LdrRegisterDllNotification");

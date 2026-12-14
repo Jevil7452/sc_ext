@@ -98,6 +98,8 @@ Options marked "NOT in the original client" add something no Valve client had; t
 
 - Invisible status in the VGui Friends menus and the overlay (vgui_friends_invisible=1, overlay_friends_invisible=1)
 
+- Friends list web pop-ups (mini profiles, emoticon previews) hidden with the browser on (vgui_friends_hide_web_popups=0)
+
 - Emoticons reach friends on the new chat (chat_emoticons_new_chat=1)
 
 **NOT in the original client, off by default**
@@ -297,6 +299,12 @@ Off: vgui_uninstall=0.  Log: "vgui-uninstall: ON ..." at startup.
 The VGui Friends list (-nofriendsui) lives in friendsui.dll. Its status menu builder already contains an "Invisible" item (status 7, "#Friends_invisible"), but adds it only when the new friends UI is active - and in that layout it drops Away, Busy, Looking to Play/Trade and Offline. sc_ext patches friendsui.dll as it loads so the classic menu shows Invisible right above Offline, with the usual check mark when you are invisible. The status handler and the status name table already handle Invisible, so nothing else changes. Only the July 2023 friendsui.dll is patched (checked byte for byte). The main window's Friends menu (regular and mini mode) gets the same: steam.menu already defines Invisible between Busy and Offline, and the menu updater already checks it when you are invisible, but in the classic layout it hides the item. sc_ext hooks that menu updater and shows the item again after each update; the first time, it logs the Friends menu's items ("vgui-friends-invisible: main window menu bar ..."). The in-game overlay's Friends window is the same friendsui.dll, running inside GameOverlayUI.exe, which sc_ext is not otherwise part of (the overlay loads the plain steamclient.dll). steam.exe starts the overlay suspended, loads sc_ext.dll into it, then lets it run; in the overlay sc_ext does nothing but this friendsui patch. Log (steam.exe): "overlay: sc_ext loaded into the overlay process"; then lines from GameOverlayUI.exe. Overlay only off: overlay_friends_invisible=0.
 
 Off: vgui_friends_invisible=0 (all of these menus).  Log: "vgui-friends-invisible: ON ..." once for the main window menu and once when the Friends UI module loads.
+
+## VGUI FRIENDS: NO WEB POP-UPS
+
+*vgui_friends_hide_web_popups, off by default; NOT in the original client*
+
+The 2023 VGui Friends list (-nofriendsui) shows two web pages as hover pop-ups: a friend's mini profile, and an emoticon's preview in the emoticon list. VGui clients before that had no pop-up there. Both are ordinary tooltips whose text is a community address; the tooltip window shows such a text (http:// or https://) in a small web view, hides its text label and waits for the page to load and size itself before it appears. With Steam's -no-browser the page never loads, so the window never appears - that is why the pop-ups are gone there. With vgui_friends_hide_web_popups=1 the window takes that same path without opening the page: nothing pops up, and the browser stays on for everything else (store, community, chat, overlay pages). Tooltips with plain text are not affected. It also applies to the Friends window in the in-game overlay when sc_ext is loaded there (overlay_friends_invisible). Log: "vgui-friends: web pop-ups (mini profiles, emoticon previews) hidden - the browser stays on", and "vgui-friends: web pop-up not shown (...)" the first time one is held back.
 
 ## DPI SCALING OPTION ON WINDOWS 7
 
