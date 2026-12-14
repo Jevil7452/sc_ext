@@ -35,6 +35,8 @@ The non-React Login dialog doesn't function, and for the time being, it is left 
 
 5. Download the latest Win32 version of libzstd.dll from https://github.com/meta/zstd/releases and place it in the folder.
 
+Note: Versions other than 1.5.7 were not tested. If downloads fail with newer versions, create an issue for it.
+
 This is required for ZSTD downloads to work.
 
 6. Take a look at the extrafiles folder in this repo for some extra files you may wish to install.
