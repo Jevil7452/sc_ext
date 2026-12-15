@@ -22,7 +22,7 @@ Options marked "NOT in the original client" add something no Valve client had; t
 
 - Private betas: access-code branches show and download again (private_betas=1)
 
-- SteamStub games: started with the original steamclient so they don't fail with "load error 3:0000065432" (redirect_skip_steamstub=1, redirect_exclude=)
+- SteamStub games, and CS:GO: started with the original steamclient so they don't fail with "load error 3:0000065432" or, in CS:GO's Trusted Mode, "Failed to connect with local Steam Client process" (redirect_skip_steamstub=1, redirect_exclude=csgo.exe)
 
 - Newer steamwebhelper (CEF 126): message numbers translated for the 2023 client, in Steam and the overlay (cef_command_map=1, overlay_cef_command_map=1)
 
@@ -707,7 +707,7 @@ Games wrapped in Valve's SteamStub DRM (e.g. Wolfenstein: Youngblood, many id Te
 
 - redirect_skip_steamstub=0 turns auto-detection off (and the relay with it).
 
-- redirect_exclude=\<exe names> forces the same for specific exes (e.g. a launcher whose game lives in another folder).
+- redirect_exclude=\<exe names> forces the same for specific exes (e.g. a launcher whose game lives in another folder). Default: csgo.exe - CS:GO (AppID 4465480) starts in Trusted Mode, which only lets Valve-signed DLLs into the game; the _ext steamclient is a modified copy without Valve's signature, so with it CS:GO stops at start-up with "FATAL ERROR: Failed to connect with local Steam Client process!". With the original, signed steamclient it starts in Trusted Mode as usual (-insecure would also start it, but turns Trusted Mode and VAC off). The game then runs without sc_ext's game-side features, which it does not need.
 
 Caveat: a non-SteamStub game started WHILE a bypassed one is running also gets the original steamclient (no adapters) for that session. Log: every launch gets one line - "redirect: \<exe> is SteamStub-wrapped - launching with the original steamclient", "... starts from a folder with SteamStub-wrapped ...", "redirect: launch \<exe> - not SteamStub-wrapped, keeps the _ext steamclient", or "could not read the exe (error N)" - and later "redirect: last bypassed game exited". No line at all for a game launch means the launch was not seen; send the log.
 

@@ -14796,6 +14796,7 @@ using CPIW_t = BOOL (WINAPI*)(HANDLE, LPCWSTR, LPWSTR, LPSECURITY_ATTRIBUTES, LP
                               LPVOID, LPCWSTR, LPSTARTUPINFOW, LPPROCESS_INFORMATION, PHANDLE);
 static CPIW_t CPIW_Orig;
 
+
 // CreateProcessInternalW: what CreateProcessW/A, CreateProcessAsUserW and ShellExecute
 // all end up in (kernel32 on Win7, kernelbase on Win8+)
 static BOOL WINAPI CPIW_Hook(HANDLE tok, LPCWSTR app, LPWSTR cmd, LPSECURITY_ATTRIBUTES pa, LPSECURITY_ATTRIBUTES ta,
@@ -14909,7 +14910,7 @@ static DWORD WINAPI StubRelayThread(LPVOID) {
 
 static void SetupStubBypass() {
     g_skipStub = Cfg(L"redirect_skip_steamstub", 1) != 0;
-    CfgStr(L"redirect_exclude", L"", g_redirExcl, 1024);
+    CfgStr(L"redirect_exclude", L"csgo.exe", g_redirExcl, 1024);   // CS:GO: Trusted Mode accepts only signed DLLs
     for (WCHAR* p = g_redirExcl; *p; p++) if (*p == L',' || *p == L';' || *p == L'\t') *p = L' ';
     if (!g_skipStub && !g_redirExcl[0]) return;
     if (!LoadAdvapi()) { Log("redirect: advapi32 unavailable - SteamStub bypass off"); return; }
