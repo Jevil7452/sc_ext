@@ -108,9 +108,11 @@ My personal recommendations for some settings:
 
 `vgui_library_stop_button=1` - adds the Stop button to running games
 
-# Bugs 
+# Bugs and feature requests
 
 Report them here in the Issues tab. Send the game if it is relevant, however if it is not a free game you'll most likely want to also upload the log file. Delete the old file and let it create a new one, reproduce the bug and upload it here.
+
+Feature requests are welcome too, they can be for a feature missing that was there in original VGui clients, a feature from the CEF clients, or an entirely new feature not seen in any client.
 
 If a game fails at startup, it's worth trying to add it to `redirect_exclude` in sc_ext_override.ini or/and `no_browser_game_browser_override_*` if using no_browser=1, before assuming the game won't work at all. Even if you manage to get it working, create an issue anyways, so it can get added as a default setting.
 
