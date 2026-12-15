@@ -7111,6 +7111,7 @@ static void ArtTheme(int c) {                              // 0 red, 1 green, 2 
     if (void* f = LibNewsPanel()) if (void* l = Child(f, "headerlabel", 0)) setStyle(l, st);
     if (void* f = LibClPanel()) if (void* l = Child(f, "headerlabel", 0)) setStyle(l, st);
     if (void* f = LibAchPanel()) if (void* l = Child(f, "headerlabel", 0)) setStyle(l, st);
+    if (void* f = LibNsPanel()) if (void* l = Child(f, "headerlabel", 0)) setStyle(l, st);   // Non-Steam too (2020: page +38Ch)
 }
 static void ArtStartFade(int next) {
     ShowCtl(LibPagePanel(), "headerimagea", true); ShowCtl(LibPagePanel(), "headerimageb", true);
@@ -15077,7 +15078,7 @@ static DWORD WINAPI StubRelayThread(LPVOID) {
 
 static void SetupStubBypass() {
     g_skipStub = Cfg(L"redirect_skip_steamstub", 1) != 0;
-    CfgStr(L"redirect_exclude", L"csgo.exe PlayGTAV.exe GTA5.exe", g_redirExcl, 1024);   // CS:GO Trusted Mode, GTA V BattlEye: only signed DLLs
+    CfgStr(L"redirect_exclude", L"csgo.exe PlayGTAV.exe GTA5.exe GTA5_BE.exe GTA5_Enhanced.exe GTA5_Enhanced_BE.exe", g_redirExcl, 1024);   // CS:GO Trusted Mode, GTA V BattlEye: only signed DLLs
     for (WCHAR* p = g_redirExcl; *p; p++) if (*p == L',' || *p == L';' || *p == L'\t') *p = L' ';
     if (!g_skipStub && !g_redirExcl[0]) return;
     if (!LoadAdvapi()) { Log("redirect: advapi32 unavailable - SteamStub bypass off"); return; }
