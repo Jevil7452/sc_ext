@@ -10790,6 +10790,65 @@ static void LibFilterTag(void* filter, char* out, int cap) {
     if (el && el[0]) lstrcpynA(out, el[0], cap);
 }
 
+// vgui_downloads_filter_text : the filter button reads "Downloads" on the Downloads page.
+// The button's text comes from the navigator's apply routine (4E8630 -> 4E4B40, which still has
+// "#steam_library_downloads" for page 8), but 2023's routine returns at once for page 8, and
+// GetPage(8) - every way to Downloads goes through it - only calls the routine for that page.
+// So that word is never used - not even by the filter menu's own Downloads item (SetFilterPanel
+// -> the same routine) - and the button keeps the previous filter's word ("Games", "Software").
+// 2020 hid the button on Downloads; the older VGui clients showed it there reading "Downloads"
+// (hence the screenshots that show it). With this on (default),
+// GetPage(8) also sets the word, and the next GetPage(2) - which never re-sets it either - puts
+// the games filter's word back.
+static bool g_dlFilterText;
+static bool g_dlTextShown;
+static void* g_navGetPageOrig;
+static void NavFilterButtonText(BYTE* nav, int page, int flags, const char* tag) {
+    static WCHAR out[0x800];
+    void* btn = *(void**)(nav + 0x27C);
+    if (!btn) return;
+    out[0] = 0;
+    ((void (__cdecl*)(void*, void*, int, int, const char*, WCHAR*, int))(g_uiBase + 0x4E4B40))(nav, btn, page, flags, tag ? tag : "", out, sizeof(out));
+}
+static void* __fastcall NavGetPage_Hook(BYTE* nav, void* edx, int page) {
+    void* r = ((void* (__fastcall*)(BYTE*, void*, int))g_navGetPageOrig)(nav, edx, page);
+    if (!nav || *(int*)(nav + 0x214) != page) return r;
+    if (page == kNavPageDownloads) {
+        NavFilterButtonText(nav, kNavPageDownloads, 0, nullptr);
+        if (!g_dlTextShown) {
+            static bool logged;
+            if (!logged) { logged = true; Log("vgui-downloads: the filter button reads Downloads on the Downloads page"); }
+        }
+        g_dlTextShown = true;
+    } else if (page == 9) {
+        g_dlTextShown = false;                       // the Music page sets its own word
+    } else if (page == 2 && g_dlTextShown) {
+        g_dlTextShown = false;
+        int flags = *(int*)(nav + 0x258);
+        if (flags <= 0) flags = 1;
+        char tag[256];
+        LibFilterTag(nav + 0x2C0, tag, sizeof(tag));
+        NavFilterButtonText(nav, 2, flags, tag);
+    }
+    return r;
+}
+static void ArmDlFilterText(BYTE* base) {
+    g_dlFilterText = Cfg(L"vgui_downloads_filter_text", 1) != 0;
+    if (!g_dlFilterText || !g_vguiDownloads) return;
+    static const BYTE gp[] = { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x3C, 0x53, 0x8B, 0x5D, 0x08, 0x56, 0x57, 0x8B, 0xF1 };
+    static const BYTE cur[] = { 0x8B, 0x86, 0x14, 0x02, 0x00, 0x00 };                   // mov eax,[esi+214h] (current page)
+    static const BYTE skip8[] = { 0x83, 0xFF, 0x08, 0x0F, 0x84 };                       // the apply routine: cmp edi,8; je
+    static const BYTE txt[] = { 0x55, 0x8B, 0xEC, 0x8B, 0x55, 0x1C, 0x33, 0xC0 };
+    bool ok = !memcmp(base + RVA_UI_NavGetPage, gp, sizeof(gp)) && !memcmp(base + 0x4E83C8, cur, sizeof(cur)) &&
+              !memcmp(base + 0x4E865F, skip8, sizeof(skip8)) &&
+              (!memcmp(base + 0x4E4B40, txt, sizeof(txt)) || (g_navFilterTextOrig && base[0x4E4B40] == 0xE9)) &&   // (hooked for Tools)
+              *(DWORD*)(base + 0x4E508E + 6) == (DWORD)(uintptr_t)(base + 0xAC1E0C) &&     // page 8: "#steam_library_downloads"
+              lstrcmpA((const char*)(base + 0xAC1E0C), "#steam_library_downloads") == 0;
+    if (!ok) { Log("vgui-downloads: navigator code differs - the filter button keeps its word on Downloads"); return; }
+    if (!Hook(base + RVA_UI_NavGetPage, (void*)&NavGetPage_Hook, &g_navGetPageOrig, "navigator GetPage") ||
+        MH_EnableHook(base + RVA_UI_NavGetPage) != MH_OK) { Log("vgui-downloads: GetPage hook failed - the filter button keeps its word on Downloads"); return; }
+}
+
 // the filter choice across restarts. The navigator still saves it with its user config
 // (GetUserConfigSettings writes filter_flags and filter_tag), but 2023's ApplyUserConfig-
 // Settings only reads musicnavdisplaymode back. 2020's also read the two filter keys - if
@@ -13344,6 +13403,7 @@ static void ArmVguiLibrary(BYTE* base) {
     if (!NavHookInstall(base)) return;
     ArmLibToolsFilter(base);              // Tools in the filter menu
     ArmLibTabFilters(base);               // the Library tab's menu = the filter menu (vgui_library_tab_filters)
+    ArmDlFilterText(base);                // "Downloads" on the filter button on the Downloads page
     g_libColOk = LibColumnCheck(base);
     g_libArtOk = LibArtCheck(base);
     g_libWelOk = LibWelcomeCheck(base);
