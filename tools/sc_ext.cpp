@@ -6292,8 +6292,92 @@ static bool LibUninstallOnly(void* app) {   // installed, nothing to launch (a r
     return g_libUninstallBtn && AppFlag(app, APP_HasLocal) && !AppFlag(app, APP_CanLaunch) &&
            !AppFlag(app, APP_HideDC) && AppFlag(app, APP_Ready58) && !AppFlag(app, APP_Preload);
 }
+// vgui_library_stop_button (not in any VGui client; off by default): while the selected game runs,
+// the launch button is "Stop" - as the newer library's - and ends it the way that library's Stop
+// does (its Apps.TerminateApp, SteamUI 1C2B00: IClientUser::TerminateGame - slot 6Ch - with the
+// game's CGameID and bForce false, as the newer client's script passes it);
+// "Stopping" until it has gone. Words from the newer client (GameAction_Stop,
+// GameAction_Terminating) in the client's language. 2020's button had no running state at all.
+static const int APP_IsRunning = 0xC0, CU_TerminateGame = 0x6C;
+static bool g_libStopBtn, g_libStopOk;
+static uint32_t g_libStopApp; static DWORD g_libStopAt;
+static bool LibStopMode(void* app) { return g_libStopBtn && g_libStopOk && app && AppFlag(app, APP_IsRunning); }
+// Its icon: the launch button's style (DetailsLaunchButton, in gamespage_details_subheader.layout)
+// draws graphics/icon_play, and 2023 has no stop style to switch to. The button gets one made
+// the same way - DetailsStopButton, the launch style's stock values (inset, font, colours,
+// launch gradient) with graphics/icon_button_stop_over: the client's own "stop" glyph (the web
+// toolbar's Stop button, a ringed X) in its bright hover picture, as light as the launch
+// button's white icons (icon_play / icon_install / icon_buy); the grey icon_close read too dark
+// beside them. The same picture in every state, as the launch style keeps icon_play in every
+// state. It is added to that layout's style sheet
+// through vgui2: the scheme manager's GetStyleSheet (slot 74h) for the layout, then the sheet's
+// own style loader (vgui2_s 11280, what reading a layout's "styles" section calls).
+// (A skin that restyles the launch button does not restyle this one; without the style the
+// button keeps the launch look.)
+static bool g_libStopStyle;
+static bool* g_libStopStyleWas;
+static void* g_libStopSheet;
+static void* KvSub(void* kv, const char* name) {
+    return ((void* (__thiscall*)(void*, const char*, bool, void*))UiF(F_KV_FindKeyCreate))(kv, name, true, nullptr);
+}
+static bool LibStopStyleAdd() {
+    static bool checked, ok;
+    static BYTE* vg;
+    if (!checked) {
+        checked = true;
+        vg = (BYTE*)GetModuleHandleW(L"vgui2_s.dll");
+        void* sm = ((Getter_t)(g_uiBase + RVA_UI_SchemeMgrGetter))();
+        static const BYTE ls[] = { 0x55, 0x8B, 0xEC, 0x81, 0xEC, 0x4C, 0x01, 0x00, 0x00, 0x53, 0x56, 0x57, 0x8B, 0xF9 };
+        static const BYTE gs[] = { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x0C, 0x53, 0x56, 0x57, 0x8B, 0x7D, 0x08, 0x8B, 0xD9 };
+        ok = vg && sm && !memcmp(vg + 0x11280, ls, sizeof(ls)) && !memcmp(vg + 0x17DE0, gs, sizeof(gs)) &&
+             VSLOT(sm, 0x74) == vg + 0x17DE0;
+        if (!ok) Log("vgui-library: Stop button - vgui2 style code differs, the button keeps the launch look");
+    }
+    if (!ok) return false;
+    void* sm = ((Getter_t)(g_uiBase + RVA_UI_SchemeMgrGetter))();
+    void* sheet = ((void* (__thiscall*)(void*, const char*))VSLOT(sm, 0x74))(sm, "resource/layout/gamespage_details_subheader.layout");
+    if (!sheet) return false;
+    void* kv = KvNew("styles");
+    if (!kv) return false;
+    static const char* const states[] = { "", ":Hover", ":Selected", ":Active", ":Disabled" };
+    static const char* const grad[] = { "gradient( x0, y0+1, x1, y1-1, launch1, launch2 )", "gradient( x0, y0+1, x1, y1-1, launch0, launch2 )",
+        "gradient( x0, y0+1, x1, y1-1, focus, launch2 )", "gradient( x0, y0+1, x1, y1-1, focus, launch2 )",
+        "gradient( x0, y0+1, x1, y1-1, buttonfacedisabled, buttonfacedisabled )" };
+    for (int i = 0; i < 5; i++) {
+        char nm[48]; wsprintfA(nm, "DetailsStopButton%s", states[i]);
+        void* st = KvSub(kv, nm);
+        if (!st) continue;
+        KvSetStr(st, "inset", "23 2 0 1");
+        KvSetStr(st, "font-family", "basefont");
+        KvSetStr(st, "font-size", "16");
+        KvSetStr(st, "font-weight", "400");
+        KvSetStr(st, "textcolor", i == 4 ? "TextDisabled" : "White");
+        KvSetStr(st, "font-style", "uppercase");
+        KvSetStr(st, "bgcolor", "none");
+        if (void* r = KvSub(st, "render"))
+            KvSetStr(r, "1", "image( x0 + 4, y0 + 3, x1, y1, graphics/icon_button_stop_over )");   // (20x20, its 17x17 glyph centred where the play icon sits)
+        if (void* r = KvSub(st, "render_bg")) KvSetStr(r, "0", grad[i]);
+    }
+    ((void (__thiscall*)(void*, void*, void*))(vg + 0x11280))(sheet, kv, nullptr);   // (the KeyValues stay with it)
+    if (sheet != g_libStopSheet) Log("vgui-library: Stop button style added (DetailsStopButton, graphics/icon_button_stop_over)");
+    g_libStopSheet = sheet;
+    return true;
+}
 static bool LibButtonState(void* app, const char** text, const char** style) {
     *text = nullptr; *style = "detailsLaunchButton";
+    if (g_libStopApp && SteamAppFor(g_libStopApp) == app && !AppFlag(app, APP_IsRunning)) g_libStopApp = 0;   // it has gone: a new run starts as Stop
+    if (g_libStopStyleWas && !LibStopMode(app)) *g_libStopStyleWas = false;
+    if (LibStopMode(app) && AppFlag(app, APP_CanLaunch)) {
+        bool stopping = g_libStopApp && SteamAppFor(g_libStopApp) == app && GetTickCount() - g_libStopAt < 30000;
+        static bool s_wasStop;
+        if (!s_wasStop) g_libStopStyle = LibStopStyleAdd();          // (again each time: a reloaded sheet loses it)
+        s_wasStop = true;
+        g_libStopStyleWas = &s_wasStop;
+        *style = g_libStopStyle ? "detailsStopButton" : "detailsLaunchButton";
+        *text = stopping ? LangStrFor(LS_GameAction_Terminating, "library_stopping", "Stopping")
+                         : LangStrFor(LS_GameAction_Stop, "library_stop", "Stop");
+        return true;
+    }
     int isFree = ((int (__thiscall*)(void*, const char*, int))(g_uiBase + RVA_LIB_AppKvInt))(app, "extended/isfreeapp", 0);
     if (!AppFlag(app, APP_Owned) && isFree <= 0 && !AppFlag(app, APP_Free10C)) {
         if (AppFlag(app, APP_GuestPass)) { *style = "detailsbutton"; *text = "#Steam_ActivateGuestPass"; return true; }
@@ -10418,6 +10502,19 @@ static void LibRunApp(uint32_t a, const char* how) {
     ((NoArg_t)UiF(F_KV_DeleteThis))(kv);
 }
 static void LibRunSelected(const char* how) { LibRunApp(LibSelectedAppIn(LibCurList()), how); }
+// the Stop button (vgui_library_stop_button): what the newer library's Stop calls
+static void LibStopApp(uint32_t a, void* app) {
+    DWORD now = GetTickCount();
+    if (a == g_libStopApp && now - g_libStopAt < 3000) return;          // (one click can arrive twice)
+    void* cu = ((Getter_t)(g_uiBase + RVA_UI_GetClientUser))();
+    if (!cu) { Log("vgui-library: Stop - no IClientUser, %u left running", a); return; }
+    uint64_t gid = a;
+    if (*(void**)app == g_uiBase + RVA_VT_SteamApp && AppFlag(app, APP_IsShortcut)) gid = *(uint64_t*)((BYTE*)app + 0xC);
+    g_libStopApp = a; g_libStopAt = now;
+    Log("vgui-library: Stop button -> TerminateGame %u (game ID %08x%08x)", a, (unsigned)(gid >> 32), (unsigned)gid);
+    ((bool (__thiscall*)(void*, uint64_t, int))VSLOT(cu, CU_TerminateGame))(cu, gid, 0);   // (bForce passed as a full 0)
+    g_glh.lastRefresh = 0;                                             // the button shows "Stopping" at once
+}
 static const int GA_DeleteApp = 0x208;   // CGameActions "DeleteApp" (KeyValues: appID), the right-click Uninstall...
 static void LibUninstallSelected() {
     uint32_t a = LibSelectedApp();
@@ -10439,6 +10536,7 @@ static void __fastcall LibPage_OnCommand(void* self, void* edx, const char* cmd)
         uint32_t a = LibSelectedApp();
         void* app = a ? SteamAppFor(a) : nullptr;
         if (app && LibUninstallOnly(app)) { LibUninstallSelected(); return; }
+        if (app && LibStopMode(app)) { LibStopApp(a, app); return; }
         LibRunSelected("launch button"); return;
     }
     if (self == LibPagePanel() && LibLinkCommand(cmd)) return;
@@ -13404,6 +13502,15 @@ static void ArmVguiLibrary(BYTE* base) {
     ArmLibToolsFilter(base);              // Tools in the filter menu
     ArmLibTabFilters(base);               // the Library tab's menu = the filter menu (vgui_library_tab_filters)
     ArmDlFilterText(base);                // "Downloads" on the filter button on the Downloads page
+    g_libStopBtn = Cfg(L"vgui_library_stop_button", 0) != 0;
+    if (g_libStopBtn) {
+        static const BYTE term[] = { 0x8B, 0x79, 0x6C };                            // TerminateApp: mov edi,[ecx+6Ch] (TerminateGame)
+        g_libStopOk = ((void**)(base + RVA_VT_SteamApp))[APP_IsRunning / 4] == base + 0x20DA80 &&   // CSteamApp: running (state 2000h)
+                      base[0x1C2B58] == 0xE8 && *(int*)(base + 0x1C2B59) == (int)(RVA_UI_GetClientUser - (0x1C2B58 + 5)) &&
+                      !memcmp(base + 0x1C2B6A, term, sizeof(term));
+        Log(g_libStopOk ? "vgui-library: Stop button on (a running game's launch button stops it)"
+                        : "vgui-library: Stop button - client code differs, left off");
+    }
     g_libColOk = LibColumnCheck(base);
     g_libArtOk = LibArtCheck(base);
     g_libWelOk = LibWelcomeCheck(base);
@@ -14970,7 +15077,7 @@ static DWORD WINAPI StubRelayThread(LPVOID) {
 
 static void SetupStubBypass() {
     g_skipStub = Cfg(L"redirect_skip_steamstub", 1) != 0;
-    CfgStr(L"redirect_exclude", L"csgo.exe", g_redirExcl, 1024);   // CS:GO: Trusted Mode accepts only signed DLLs
+    CfgStr(L"redirect_exclude", L"csgo.exe PlayGTAV.exe GTA5.exe", g_redirExcl, 1024);   // CS:GO Trusted Mode, GTA V BattlEye: only signed DLLs
     for (WCHAR* p = g_redirExcl; *p; p++) if (*p == L',' || *p == L';' || *p == L'\t') *p = L' ';
     if (!g_skipStub && !g_redirExcl[0]) return;
     if (!LoadAdvapi()) { Log("redirect: advapi32 unavailable - SteamStub bypass off"); return; }
