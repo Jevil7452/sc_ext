@@ -44,6 +44,7 @@ This is required for ZSTD downloads to work.
 * bin\cef\cef.win7x64 - 64-bit CEF 126, with a modification to let it open chrome://flags. You'll need to extract libcef.7z
 * friends\FriendsDialog.res - adds a Maximize button to the Friends dialog
 * package\steam_client_win32.manifest - removes the version number from the manifest so some features can continue working
+* resource\layout\gamespage_details_nonsteam.layout - fixes the coloring so that it matches other sections of the Details page
 * resource\layout\screenshotmanager.layout - disables smooth scrolling in the screenshot manager
 * resource\layout\uinavigatorpanel.layout - corrects a misalignment between the game library and the search box
 * resource\menus\steam.menu - reveals the OS X-exclusive Window menu
