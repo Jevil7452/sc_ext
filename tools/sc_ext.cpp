@@ -6050,6 +6050,30 @@ static void* __fastcall LibPage_GetMessageMap(void*, void*) {
 //   Play / Install  CGameActions "RunGame" (appID) - what the list's right-click Play does
 static const DWORD RVA_LIB_RootDlg = 0x2694E0, RVA_LIB_GaRunGame = 0x1D16A0, RVA_LIB_AppKvInt = 0x236100;
 static const DWORD RVA_LIB_GetPlaytime = 0x279600;
+// From Small Mode: the root dialog's ShowLibrary / ShowMusic (2020 and 2023 alike) only bring the
+// Small Mode window back while its flag (+3C8h) is set, so the page or filter was set behind it.
+// 2020's menu routes for these - its View > Music (steam://nav/..., root vt 418h, 2020 1DE7F0) and
+// its ShowHiddenGames (2020 1DE420) - called the root's Activate first (vt 270h, 2023 249520), which
+// clears that flag, hides the Small Mode window and shows the main one: Large Mode, on that page.
+static const DWORD RVA_UI_RootActivate = 0x249520, RVA_UI_RootVtbl0 = 0xA38A94;
+static const int   VT_RootActivate = 0x270, kRootSmallMode = 0x3C8;
+static bool  g_rootActivateOk, g_rootActivateChecked;
+static bool CheckRootActivate(BYTE* base) {
+    if (g_rootActivateChecked) return g_rootActivateOk;
+    g_rootActivateChecked = true;
+    static const BYTE wSm[] = { 0x80, 0xBE, 0xC8, 0x03, 0x00, 0x00, 0x00 };        // cmp byte ptr [esi+3C8h],0 (ShowLibrary / ShowMusic)
+    static const BYTE wGet[] = { 0x8A, 0x9E, 0xC8, 0x03, 0x00, 0x00 };             // Activate: mov bl,[esi+3C8h]
+    static const BYTE wClr[] = { 0xC6, 0x86, 0xC8, 0x03, 0x00, 0x00, 0x00 };       //           mov byte ptr [esi+3C8h],0
+    g_rootActivateOk = ((void**)(base + RVA_UI_RootVtbl0))[VT_RootActivate / 4] == base + RVA_UI_RootActivate &&
+                       !memcmp(base + 0x24D189, wSm, sizeof(wSm)) && !memcmp(base + 0x24D1D9, wSm, sizeof(wSm)) &&
+                       !memcmp(base + 0x249531, wGet, sizeof(wGet)) && !memcmp(base + 0x249539, wClr, sizeof(wClr));
+    return g_rootActivateOk;
+}
+static void RootLeaveSmallMode(void* root) {
+    if (!g_rootActivateOk || !root || !*((BYTE*)root + kRootSmallMode)) return;
+    ((NoArg_t)VSLOT(root, VT_RootActivate))(root);
+    Log("vgui-menu: from Small Mode - Large Mode first (as 2020)");
+}
 static const int   kCtlPlaytime = 0x324, GA_RunGame = 0x27C;
 static const int   LIST_SelCount = 0x35C, LIST_SelApps = 0x350;
 static const int   APP_HasLocal = 0x34, APP_Flags = 0x44, APP_Ready58 = 0x58, APP_Owned = 0x68, APP_Expired = 0x80,
@@ -10735,6 +10759,7 @@ static const DWORD RVA_UI_NavFilterBuilder = 0x4E93E0, RVA_UI_NavFilterKv = 0x4E
 static const int   kNavFilterBtn = 0x27C, kNavFilterExtra = 0x2E8, kLabelSubMenu = 0x134, kLabelRebuild = 0x138,
                    kNavLibraryLabel2 = 0x2BC, kNavCurPageId2 = 0x214;   // (as kNavLibraryLabel / kNavCurPageId below)
 static bool g_libTabFilters;      // vgui_library_tab_filters
+static bool g_libToolsOk;         // the Tools filter is in (Small Mode's Tools item needs it)
 extern "C" DWORD g_libToolsRetA __asm__("g_libToolsRetA");
 extern "C" DWORD g_libToolsRetB __asm__("g_libToolsRetB");
 DWORD g_libToolsRetA, g_libToolsRetB;
@@ -10848,6 +10873,7 @@ static void ArmLibToolsFilter(BYTE* base) {
     if (!PatchBytes(a, wa, pa, 8, "vgui-library tools item (menu)") || !PatchBytes(b, wb, pb, 6, "vgui-library tools item (tab)") ||
         !PatchBytes(base + 0x4E87A8 + 0x1F, &one, &zero, 1, "vgui-library tools type")) return;
     FlushInstructionCache(GetCurrentProcess(), base + 0x4E8000, 0x3000);
+    g_libToolsOk = true;
     Log("vgui-library: the filter menu has Tools again (filter type 20h)");
 }
 static void ArmLibTabFilters(BYTE* base) {
@@ -10867,6 +10893,101 @@ static void ArmLibTabFilters(BYTE* base) {
               MH_EnableHook(base + RVA_UI_NavLibTabMenu) == MH_OK;
     if (!h2) { g_libTabFilters = false; Log("vgui-library: Library tab menu hook failed - it keeps Home / Collections"); return; }
     Log("vgui-library: Library tab menu - the library filters (vgui_library_tab_filters)");
+}
+// ---- Small Mode's filter menu: Tools and Downloads (both NOT in the original client) ----------
+// Small Mode's filter button (CGamesPage_Mini, 4D42A0) uses the same builder. In 2020 and 2023
+// alike the builder leaves out the Tools and Downloads items when its navigator's name holds
+// "_mini" (V_stristr, 4E94FE -> [ebp-9]; skipped at 4EA3BF). Two options, off by default:
+//   vgui_smallmode_tools_filter      "Tools (n)" in Small Mode's menu. Small Mode's own
+//       SetFilterPanel (4D4620 -> 4D4550) hands any filter_flags straight to its CAppFilter, which
+//       still has the tools type (20h), and its button text goes through the text routine the
+//       Tools filter already answers - so the tools are listed in Small Mode itself.
+//   vgui_smallmode_downloads_filter  "Downloads" in Small Mode's menu. Small Mode has no
+//       Downloads page (its handler ignores "page" and would set filter_flags 0), so picking it
+//       does what the main window's item does - SetFilterPanel {page 8} to the main window's
+//       navigator - after switching to Large Mode (the root dialog's Activate, as 2020's menu routes).
+// The skip at 4EA3BF jumps to MiniSkipStub, which adds the chosen items (a divider before each,
+// as in the main window's menu) and goes on where the builder's own code fits.
+static bool g_miniTools, g_miniDownloads;
+static const DWORD RVA_UI_MiniSetFilter = 0x4D4620, RVA_UI_MiniVtbl = 0xABC0AC, RVA_UI_NavVtbl0 = 0xAC0CAC;
+static const int   VT_MiniSetFilter = 0x354, kRootNav0 = 0x3B8, VT_NavSetFilterPanel0 = 0x27C;
+extern "C" DWORD g_miniSkipJmp __asm__("g_miniSkipJmp");
+DWORD g_miniSkipJmp;
+extern "C" DWORD __cdecl MiniExtraItems(void* menu, BYTE* frame) __asm__("MiniExtraItems");
+extern "C" DWORD __cdecl MiniExtraItems(void* menu, BYTE* frame) {
+    BYTE* base = g_uiBase;
+    if (!frame[-9]) return (DWORD)(uintptr_t)(base + 0x4EA3C9);          // not Small Mode: the builder's own path
+    if (!menu) return (DWORD)(uintptr_t)(base + 0x4EA4E4);
+    if (g_miniTools) {
+        ((void (__thiscall*)(void*, const char*))VSLOT(menu, 0x264))(menu, nullptr);   // divider
+        LibToolsItem(menu, nullptr, frame);
+    }
+    if (g_miniDownloads) {
+        ((void (__thiscall*)(void*, const char*))VSLOT(menu, 0x264))(menu, nullptr);
+        return (DWORD)(uintptr_t)(base + 0x4EA413);                       // the builder's Downloads item, then Hidden
+    }
+    return (DWORD)(uintptr_t)(base + 0x4EA4E4);                           // Hidden (as before)
+}
+extern "C" __attribute__((naked)) void MiniSkipStub() {
+    __asm__ volatile(
+        "pushal\n\t"
+        "pushl %ebp\n\t"
+        "pushl %esi\n\t"
+        "calll MiniExtraItems\n\t"
+        "addl $8, %esp\n\t"
+        "movl %eax, g_miniSkipJmp\n\t"
+        "popal\n\t"
+        "jmpl *g_miniSkipJmp\n\t");
+}
+static void* g_miniSetFilterOrig;
+static void __fastcall MiniSetFilter_Hook(void* self, void* edx, void* kv) {
+    if (g_miniDownloads && kv) {
+        void* k = ((void* (__thiscall*)(void*, const char*))UiF(F_KV_FindKey))(kv, "page");
+        if (k && ((int (__cdecl*)(void*, int, void*))UiF(F_KV_GetIntValue))(k, 0, nullptr) == kNavPageDownloads) {
+            void* root = ((Getter_t)(g_uiBase + RVA_LIB_RootDlg))();
+            BYTE* nav = root ? *(BYTE**)((BYTE*)root + kRootNav0) : nullptr;
+            if (nav && *(void**)nav == g_uiBase + RVA_UI_NavVtbl0) {
+                RootLeaveSmallMode(root);
+                ((PtrArg_t)VSLOT(nav, VT_NavSetFilterPanel0))(nav, kv);
+                Log("vgui-library: Small Mode filter menu - Downloads (Large Mode)");
+                return;
+            }
+            Log("vgui-library: Small Mode filter menu - Downloads: no main window navigator - ignored");
+            return;
+        }
+    }
+    ((void (__fastcall*)(void*, void*, void*))g_miniSetFilterOrig)(self, edx, kv);
+}
+static void ArmMiniFilters(BYTE* base) {
+    g_miniTools = Cfg(L"vgui_smallmode_tools_filter", 0) != 0;
+    g_miniDownloads = Cfg(L"vgui_smallmode_downloads_filter", 0) != 0;
+    if (!g_miniTools && !g_miniDownloads) return;
+    if (g_miniTools && !g_libToolsOk) { g_miniTools = false; Log("vgui-library: Small Mode Tools filter - needs the Tools filter, which is off"); }
+    static const BYTE wSkip[] = { 0x80, 0x7D, 0xF7, 0x00, 0x0F, 0x85, 0x1B, 0x01, 0x00, 0x00 };   // cmp byte ptr [ebp-9],0; jne 4EA4E4
+    static const BYTE wHid[]  = { 0x83, 0xBD, 0x38, 0xFF, 0xFF, 0xFF, 0x00 };                     // 4EA4E4: cmp [ebp-0C8h],0 (Hidden)
+    static const BYTE wMini[] = { 0x55, 0x8B, 0xEC, 0x53, 0x57, 0x68 };
+    bool ok = !memcmp(base + 0x4EA3BF, wSkip, sizeof(wSkip)) && !memcmp(base + 0x4EA4E4, wHid, sizeof(wHid)) &&
+              base[0x4EA3BC] == 0x8B && base[0x4EA3BD] == 0x75 && base[0x4EA3BE] == 0xF0 &&               // mov esi,[ebp-10h] (the menu)
+              base[0x4EA3C9] == 0x85 && base[0x4EA3CA] == 0xF6 && base[0x4EA413] == 0x68 &&
+              base[0x4E94FE] == 0x68 && *(DWORD*)(base + 0x4E94FF) == (DWORD)(uintptr_t)(base + 0xAC219C) &&
+              lstrcmpA((const char*)(base + 0xAC219C), "_mini") == 0 &&
+              base[0x4E9521] == 0x0F && base[0x4E9522] == 0x95 && base[0x4E9523] == 0x45 && base[0x4E9524] == 0xF7;   // setne [ebp-9]
+    if (!ok) { g_miniTools = g_miniDownloads = false; Log("vgui-library: Small Mode filter menu code differs - left as it is"); return; }
+    if (g_miniDownloads) {
+        bool dok = CheckRootActivate(base) && ((void**)(base + RVA_UI_MiniVtbl))[VT_MiniSetFilter / 4] == base + RVA_UI_MiniSetFilter &&
+                   !memcmp(base + RVA_UI_MiniSetFilter, wMini, sizeof(wMini)) &&
+                   Hook(base + RVA_UI_MiniSetFilter, (void*)&MiniSetFilter_Hook, &g_miniSetFilterOrig, "Small Mode SetFilterPanel") &&
+                   MH_EnableHook(base + RVA_UI_MiniSetFilter) == MH_OK;
+        if (!dok) { g_miniDownloads = false; Log("vgui-library: Small Mode Downloads filter - code differs - off"); }
+    }
+    if (!g_miniTools && !g_miniDownloads) return;
+    BYTE p[10];
+    p[0] = 0xE9; *(int32_t*)(p + 1) = (int32_t)((BYTE*)&MiniSkipStub - (base + 0x4EA3BF + 5));
+    for (int i = 5; i < 10; i++) p[i] = 0x90;
+    if (!PatchBytes(base + 0x4EA3BF, wSkip, p, 10, "vgui-library Small Mode filter items")) { g_miniTools = g_miniDownloads = false; return; }
+    FlushInstructionCache(GetCurrentProcess(), base + 0x4EA3BF, 10);
+    Log("vgui-library: Small Mode filter menu - %s%s%s", g_miniTools ? "Tools" : "", g_miniTools && g_miniDownloads ? " and " : "",
+        g_miniDownloads ? "Downloads (switches to Large Mode)" : "");
 }
 static void LibLvHookButtons(BYTE* nav);
 static void LibHookSearch(BYTE* nav) {
@@ -13502,6 +13623,7 @@ static void ArmVguiLibrary(BYTE* base) {
     if (!NavHookInstall(base)) return;
     ArmLibToolsFilter(base);              // Tools in the filter menu
     ArmLibTabFilters(base);               // the Library tab's menu = the filter menu (vgui_library_tab_filters)
+    ArmMiniFilters(base);                 // Small Mode's filter menu: Tools / Downloads (options, off by default)
     ArmDlFilterText(base);                // "Downloads" on the filter button on the Downloads page
     g_libStopBtn = Cfg(L"vgui_library_stop_button", 0) != 0;
     if (g_libStopBtn) {
@@ -14007,6 +14129,7 @@ static bool MenuUrlIs(const char* url, const char* want) {
 static bool MenuShowHidden() {
     void* root = ((Getter_t)(g_uiBase + RVA_LIB_RootDlg))();
     if (!root || VSLOT(root, VT_RootShowLibrary) != g_uiBase + RVA_UI_RootShowLibrary) return false;
+    RootLeaveSmallMode(root);
     ((NoArg_t)VSLOT(root, VT_RootShowLibrary))(root);
     void* nav = *(void**)((BYTE*)root + kRootNav);
     if (!nav || *(void**)nav != g_uiBase + RVA_UI_NavVtbl) return false;
@@ -14562,6 +14685,7 @@ static void __fastcall MenuShellCmd_Hook(void* menu, void* edx, const char* url)
     if (g_vguiSoundtracks && MenuUrlIs(url, "steam://open/library/view/soundtracks")) {
         void* root = ((Getter_t)(g_uiBase + RVA_LIB_RootDlg))();
         if (root && VSLOT(root, VT_RootShowMusic) == g_uiBase + RVA_UI_RootShowMusic) {
+            RootLeaveSmallMode(root);
             ((NoArg_t)VSLOT(root, VT_RootShowMusic))(root);
             return;
         }
@@ -14596,6 +14720,7 @@ static void ArmVguiSoundtracks(BYTE* base) {
                      ((void**)(base + RVA_UI_NavVtbl))[VT_NavSetFilterPanel / 4] == base + RVA_UI_NavSetFilterPanel &&
                      base[0x24D19D] == 0x8B && base[0x24D19E] == 0x8E && *(DWORD*)(base + 0x24D19F) == (DWORD)kRootNav;   // mov ecx,[esi+3B8h]
     if (g_menuHidden && !g_menuHiddenOk) Log("vgui-menu: View > Hidden games - library code differs - left to the client");
+    if (!CheckRootActivate(base)) Log("vgui-menu: root dialog code differs - from Small Mode these menu items stay in Small Mode");
     DWORD str; CopyMemory(&str, base + RVA_UI_MenuShellCmd + 8, 4);
     DWORD mus; CopyMemory(&mus, base + 0x24D1FA, 4);
     if (lstrcmpA((const char*)(uintptr_t)str, "steam://") != 0 || lstrcmpA((const char*)(uintptr_t)mus, "music") != 0 ||
