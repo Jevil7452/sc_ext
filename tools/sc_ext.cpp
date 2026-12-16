@@ -6607,6 +6607,9 @@ static struct {
     int n; int item[kDlMax]; uint32_t id[kDlMax]; BYTE check[kDlMax];
     uint32_t imgApp, selDlc; void* tex;       // DLC whose header is showing, last selected row's DLC, its picture
     BYTE call[0x30]; DlUgcArt cb; uint32_t reqDlc;
+    int stage;                                // the request out: 0 the CDN's header.jpg, 1 the store's appdetails, 2 the address it names
+    uint32_t miss[64]; int missN;             // DLC the store names no header for (not asked again this session)
+    struct { uint32_t id; char url[256]; } store[16]; int storeNext;   // addresses the store named (hashed store_item_assets paths)
     DWORD lastPoll;
 } g_gldl;
 static void* LibDlPanel() { return g_gldl.h != -1 ? PHGet(&g_gldl.h) : nullptr; }
@@ -8223,6 +8226,10 @@ static bool LibUpdateShots(void* app, uint32_t appid) {
 //   - selecting a row shows that DLC's header and date above
 // The header comes from the store CDN (2023's own address helper, <cdn>/steam/apps/<id>/
 // header.jpg, as 2020's); until it arrives, or if it cannot be had, resource/dlc_generic_header.
+// Newer items' art is only under store_item_assets/steam/apps/<id>/<hash>/ (the old path answers
+// 404, or a small blank grey stand-in): then the store's appdetails is asked for the address it
+// names (header_image), as the Grid view does; the address is remembered for the session, and a
+// DLC the store names none for is not asked again.
 // Narrower than 590 pixels, the picture, its overlay and the date are hidden (2020: the same).
 static const DWORD RVA_UI_ImageListCtor = 0x85A230, RVA_UI_ImageListAdd = 0x85A330, RVA_UI_CdnAppsUrl = 0x2DE3C0;
 static const int   kImageListSize = 0x1C, LP_SetSortFunc = 0x23C, LP_SetSortColumn = 0x240, LP_SetColumnVisible = 0x254,
@@ -8265,8 +8272,15 @@ static void* LibDlImagePanel() { return g_gldl.imgH != -1 ? PHGet(&g_gldl.imgH) 
 static void LibDlGeneric() {
     if (void* ip = LibDlImagePanel()) ((StrArg_t)VSLOT(ip, IMG_SetImageName))(ip, SkinPic("resource/dlc_generic_header"));
 }
+static bool GvStoreHeaderUrl(const BYTE* body, uint32_t size, char* out, int cap);
+static const int kDlStubMax = 4096;                    // (as kGvStubMax: the old path's blank grey stand-in)
+static bool LibDlMissing(uint32_t id) { for (int i = 0; i < g_gldl.missN; i++) if (g_gldl.miss[i] == id) return true; return false; }
+static void LibDlSetMissing(uint32_t id) { if (!LibDlMissing(id) && g_gldl.missN < 64) g_gldl.miss[g_gldl.missN++] = id; }
+static const char* LibDlStoreUrl(uint32_t id) { for (auto& e : g_gldl.store) if (e.id == id && e.url[0]) return e.url; return nullptr; }
+static bool LibDlAskUrl(const char* url, uint32_t dlcid, int stage);
 static void __fastcall LibDl_HttpDone(DlUgcArt*, void*, BYTE* res, bool ioFail) {
     uint32_t want = g_gldl.reqDlc;
+    int stage = g_gldl.stage;
     g_gldl.reqDlc = 0;
     *(DWORD*)(g_gldl.call + 0x10) = *(DWORD*)(g_gldl.call + 0x14) = 0;
     void* http = UiGlobal(RVA_UI_HttpGetter);
@@ -8282,6 +8296,30 @@ static void __fastcall LibDl_HttpDone(DlUgcArt*, void*, BYTE* res, bool ioFail) 
     }
     ((void (__thiscall*)(void*, uint32_t))VSLOT(http, 0x3C))(http, req);
     if (want != g_gldl.imgApp || !LibDlPanel()) { if (body) VirtualFree(body, 0, MEM_RELEASE); return; }   // another DLC by now
+    if (stage == 1) {                                     // the store's appdetails: its header_image
+        char url[256] = "";
+        bool ok = body && GvStoreHeaderUrl(body, size, url, sizeof(url));
+        if (body) VirtualFree(body, 0, MEM_RELEASE);
+        if (ok) {
+            auto& e = g_gldl.store[g_gldl.storeNext++ % 16];
+            e.id = want; lstrcpynA(e.url, url, sizeof(e.url));
+            if (LibDlAskUrl(url, want, 2)) { Log("vgui-library: DLC %u header - the store names %.120s", want, url); return; }
+        }
+        Log("vgui-library: DLC %u header: the store names none (HTTP %d) - the generic picture stays", want, status);
+        LibDlSetMissing(want);
+        LibDlGeneric();
+        return;
+    }
+    bool stub = stage == 0 && body && size < (uint32_t)kDlStubMax;
+    if (stage == 0 && (stub || status == 404 || status == 403 || status == 410)) {
+        if (body) VirtualFree(body, 0, MEM_RELEASE);
+        char url[160]; wsprintfA(url, "https://store.steampowered.com/api/appdetails?appids=%u&filters=basic", want);
+        if (LibDlAskUrl(url, want, 1)) {
+            Log("vgui-library: DLC %u header: not at the old CDN path (%s) - asking the store", want, stub ? "blank stand-in" : "HTTP 404/403/410");
+            return;
+        }
+        body = nullptr;
+    }
     int w = 0, h = 0;
     BYTE* rgba = body ? ArtDecode(body, size, &w, &h) : nullptr;
     if (body) VirtualFree(body, 0, MEM_RELEASE);
@@ -8290,6 +8328,7 @@ static void __fastcall LibDl_HttpDone(DlUgcArt*, void*, BYTE* res, bool ioFail) 
     if (!rgba || !ip || !surf) {
         if (rgba) VirtualFree(rgba, 0, MEM_RELEASE);
         Log("vgui-library: DLC %u header: HTTP %d - the generic picture stays", want, status);
+        if (stage == 2) LibDlSetMissing(want);
         LibDlGeneric();
         return;
     }
@@ -8325,37 +8364,48 @@ static uint32_t LibDlTime(void* dlc, void* app) {           // 2020: the DLC's p
     uint32_t t = ((uint32_t (__thiscall*)(void*))VSLOT(dlc, APP_Purchased))(dlc);
     return t ? t : ((uint32_t (__thiscall*)(void*))VSLOT(app, APP_Purchased))(app);
 }
+static bool LibDlAskUrl(const char* url, uint32_t dlcid, int stage) {
+    void* http = UiGlobal(RVA_UI_HttpGetter);
+    if (!http || !url || !dlcid) return false;
+    if (g_gldl.reqDlc) ((void (__cdecl*)(void*))(g_uiBase + RVA_UI_CallResultUnset))(g_gldl.call), g_gldl.reqDlc = 0;
+    uint32_t req = ((uint32_t (__thiscall*)(void*, int, const char*))VSLOT(http, 0x00))(http, 1 /*GET*/, url);
+    if (!req) return false;
+    ((void (__thiscall*)(void*, uint32_t, uint32_t, uint32_t))VSLOT(http, 0x04))(http, req, dlcid, 0);
+    ((void (__thiscall*)(void*, uint32_t, uint32_t))VSLOT(http, 0x08))(http, req, 30);
+    DWORD call[2] = { 0, 0 };
+    if (!((bool (__thiscall*)(void*, uint32_t, DWORD*))VSLOT(http, 0x14))(http, req, call) || !(call[0] | call[1])) {
+        ((void (__thiscall*)(void*, uint32_t))VSLOT(http, 0x3C))(http, req);
+        return false;
+    }
+    BYTE* cr = g_gldl.call;
+    g_gldl.cb.pad = 0; g_gldl.cb.vb = kVbSelf; g_gldl.cb.slot = 0;
+    *(void**)cr = g_uiBase + RVA_UI_HttpCallResultVtbl;
+    cr[4] = 0; *(DWORD*)(cr + 8) = 0x835;                    // HTTPRequestCompleted_t
+    *(DWORD*)(cr + 0x10) = call[0]; *(DWORD*)(cr + 0x14) = call[1];
+    *(void**)(cr + 0x18) = &g_gldl.cb;
+    *(void**)(cr + 0x20) = (void*)&LibDl_HttpDone;
+    *(DWORD*)(cr + 0x24) = 0; *(DWORD*)(cr + 0x28) = 0;
+    ((void (__cdecl*)(void*, DWORD, DWORD))(g_uiBase + RVA_UI_CallResultSet))(cr, call[0], call[1]);
+    g_gldl.reqDlc = dlcid;
+    g_gldl.stage = stage;
+    return true;
+}
 // 2020's CGamesPage_Details_DLC "show this DLC above the list": its header, and its date
 static void LibDlShowItem(uint32_t dlcid, bool genericFirst) {
     void* f = LibDlPanel();
     if (!f || dlcid == g_gldl.imgApp) return;
     g_gldl.imgApp = dlcid;
     if (genericFirst) LibDlGeneric();
-    void* http = UiGlobal(RVA_UI_HttpGetter);
-    const char* cdn = ((const char* (__cdecl*)(int, int))(g_uiBase + RVA_UI_CdnAppsUrl))(1, 0);
     bool asked = false;
-    if (http && cdn && dlcid && lstrlenA(cdn) < 200) {
-        static char url[300];
-        wsprintfA(url, "%s/%u/header.jpg", cdn, dlcid);
-        if (g_gldl.reqDlc) ((void (__cdecl*)(void*))(g_uiBase + RVA_UI_CallResultUnset))(g_gldl.call), g_gldl.reqDlc = 0;
-        uint32_t req = ((uint32_t (__thiscall*)(void*, int, const char*))VSLOT(http, 0x00))(http, 1 /*GET*/, url);
-        DWORD call[2] = { 0, 0 };
-        if (req) {
-            ((void (__thiscall*)(void*, uint32_t, uint32_t, uint32_t))VSLOT(http, 0x04))(http, req, dlcid, 0);
-            ((void (__thiscall*)(void*, uint32_t, uint32_t))VSLOT(http, 0x08))(http, req, 30);
-            if (((bool (__thiscall*)(void*, uint32_t, DWORD*))VSLOT(http, 0x14))(http, req, call) && (call[0] | call[1])) {
-                BYTE* cr = g_gldl.call;
-                g_gldl.cb.pad = 0; g_gldl.cb.vb = kVbSelf; g_gldl.cb.slot = 0;
-                *(void**)cr = g_uiBase + RVA_UI_HttpCallResultVtbl;
-                cr[4] = 0; *(DWORD*)(cr + 8) = 0x835;                    // HTTPRequestCompleted_t
-                *(DWORD*)(cr + 0x10) = call[0]; *(DWORD*)(cr + 0x14) = call[1];
-                *(void**)(cr + 0x18) = &g_gldl.cb;
-                *(void**)(cr + 0x20) = (void*)&LibDl_HttpDone;
-                *(DWORD*)(cr + 0x24) = 0; *(DWORD*)(cr + 0x28) = 0;
-                ((void (__cdecl*)(void*, DWORD, DWORD))(g_uiBase + RVA_UI_CallResultSet))(cr, call[0], call[1]);
-                g_gldl.reqDlc = dlcid;
-                asked = true;
-            } else ((void (__thiscall*)(void*, uint32_t))VSLOT(http, 0x3C))(http, req);
+    if (dlcid && !LibDlMissing(dlcid)) {
+        if (const char* su = LibDlStoreUrl(dlcid)) asked = LibDlAskUrl(su, dlcid, 2);
+        else {
+            const char* cdn = ((const char* (__cdecl*)(int, int))(g_uiBase + RVA_UI_CdnAppsUrl))(1, 0);
+            if (cdn && lstrlenA(cdn) < 200) {
+                char url[300];
+                wsprintfA(url, "%s/%u/header.jpg", cdn, dlcid);
+                asked = LibDlAskUrl(url, dlcid, 0);
+            }
         }
     }
     if (!asked) LibDlGeneric();
