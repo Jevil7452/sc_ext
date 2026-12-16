@@ -41,10 +41,11 @@ This is required for ZSTD downloads to work.
 
 6. Take a look at the extrafiles folder in this repo for some extra files you may wish to install.
 
-* bin\cef\cef.win7x64 - 64-bit CEF 126, with a modification to let it open chrome://flags. You'll need to extract libcef.7z
+* bin\cef\cef.win7x64 - 64-bit CEF 126, with a modification to let it open chrome://flags. You'll need to extract libcef.7z, which is also patched to allow going to chrome://flags
 * friends\FriendsDialog.res - adds a Maximize button to the Friends dialog
 * package\steam_client_win32.manifest - removes the version number from the manifest so some features can continue working
 * resource\layout\gamespage_details_nonsteam.layout - fixes the coloring so that it matches other sections of the Details page
+* resource\layout\gamespage_grid.layout - disables smooth scrolling in the grid view of the library
 * resource\layout\screenshotmanager.layout - disables smooth scrolling in the screenshot manager
 * resource\layout\uinavigatorpanel.layout - corrects a misalignment between the game library and the search box
 * resource\menus\steam.menu - modified version of the Steam menu layout file, check comments inside of file for details
