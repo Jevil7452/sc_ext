@@ -47,7 +47,7 @@ This is required for ZSTD downloads to work.
 * resource\layout\gamespage_details_nonsteam.layout - fixes the coloring so that it matches other sections of the Details page
 * resource\layout\screenshotmanager.layout - disables smooth scrolling in the screenshot manager
 * resource\layout\uinavigatorpanel.layout - corrects a misalignment between the game library and the search box
-* resource\menus\steam.menu - reveals the OS X-exclusive Window menu
+* resource\menus\steam.menu - modified version of the Steam menu layout file, check comments inside of file for details
 * steam.cfg - a steam.cfg to block updates, the same one whose creation is described above
 
 7. Create a sc_ext_override.ini file in the root of Steam's folder and refer to the Configuration section to find out how to use it.
