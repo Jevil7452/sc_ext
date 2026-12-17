@@ -48,6 +48,7 @@ Options marked "NOT in the original client" add something no Valve client had; t
 
 - Library tab menu with the library filters, as 2020 (vgui_library_tab_filters=1)
 - Small Mode filter menu: Tools (vgui_smallmode_tools_filter=0) and Downloads (vgui_smallmode_downloads_filter=0) - NOT in the original client
+- Large Mode's selection kept across Small Mode (vgui_library_keep_selection=1): 2020's main window kept its games page, and its selection, behind Small Mode. sc_ext notes the selected game as Small Mode opens (the main window's ShowSmallMode) and selects it again once the main window has left Small Mode (its Activate - every way back), if the list no longer has it selected; it waits up to 5 seconds for the row. Details and List views; the Grid view has no list selection. Log: "Small Mode - <appid> was selected in Large Mode ...", "Large Mode again - <appid> selected again (the list had <appid>)" / "... still selected".
 
 - App icons the client could not fetch are filled in and kept on disk (vgui_app_icon_fallback=1, vgui_app_icon_cache=1)
 

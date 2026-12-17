@@ -13326,7 +13326,7 @@ static void LibGvSetFilter(int, int newFlags, const char* name) {
 static const DWORD RVA_UI_ListSectionCollapsedQ = 0x8465A0;
 static void LibSelectThink() {
     uint32_t a = g_gv.selectApp;
-    void* l = a ? LibList() : nullptr;
+    void* l = a ? (g_libView == 2 ? LibLvList() : LibList()) : nullptr;     // (the List view's list takes it the same way)
     if (!l) return;
     if (GetTickCount() - g_gv.selectSince > 5000) { Log("vgui-library: %u is not in the list - not selected", a); g_gv.selectApp = 0; return; }
     int id = ((int (__thiscall*)(void*, uint32_t))VSLOT(l, GLP_IdFromUserData))(l, a);
@@ -13337,7 +13337,50 @@ static void LibSelectThink() {
     if (((bool (__thiscall*)(void*, int))(g_uiBase + RVA_UI_ListSectionCollapsedQ))(l, sec))
         ((void (__thiscall*)(void*, int, bool))VSLOT(l, GLST_SetCollapsed))(l, sec, false);
     ((void (__thiscall*)(void*, int, int))(g_uiBase + RVA_UI_ListScrollTo))(l, id, 0);
-    Log("vgui-library: %u selected in the details view", a);
+    Log("vgui-library: %u selected in the %s view", a, g_libView == 2 ? "list" : "details");
+}
+// Small Mode and back (vgui_library_keep_selection, on by default): the game selected in Large
+// Mode is selected again when Large Mode comes back. 2020's main window kept its games page, and
+// so its selection, behind Small Mode. The selection is noted as Small Mode opens (the root's
+// ShowSmallMode, vt 3D4h, 24D060 - View > Small Mode and steam://open/minigameslist both go
+// there) and asked for again after the root's Activate has left Small Mode (vt 270h, 249520 -
+// every way back: View > Large Mode, steam://open/largegameslist, the menu items that switch).
+// It goes through the games/details/<appid> selector above, which waits up to 5 s for the row,
+// and only when the list no longer has it selected. The Grid view has no list selection; left alone.
+static bool     g_libKeepSel;
+static uint32_t g_libSmallSel;
+static void* g_rootShowSmallOrig;
+static void* g_rootActivateOrig;
+static void __fastcall RootShowSmall_Hook(BYTE* root, void* edx) {
+    if (!root[kRootSmallMode]) {
+        g_libSmallSel = g_libView == 4 ? 0 : LibSelectedAppIn(LibCurList());
+        if (g_libSmallSel) Log("vgui-library: Small Mode - %u was selected in Large Mode, kept for the way back", g_libSmallSel);
+    }
+    ((void (__fastcall*)(void*, void*))g_rootShowSmallOrig)(root, edx);
+}
+static void __fastcall RootActivate_Hook(BYTE* root, void* edx) {
+    bool wasSmall = root[kRootSmallMode] != 0;
+    ((void (__fastcall*)(void*, void*))g_rootActivateOrig)(root, edx);
+    if (!wasSmall || root[kRootSmallMode] || !g_libSmallSel) return;
+    uint32_t a = g_libSmallSel;
+    g_libSmallSel = 0;
+    if (g_libView == 4) return;
+    uint32_t now = LibSelectedAppIn(LibCurList());
+    if (now == a) { Log("vgui-library: Large Mode again - %u still selected", a); return; }
+    g_gv.selectApp = a; g_gv.selectSince = GetTickCount();
+    Log("vgui-library: Large Mode again - %u selected again (the list had %u)", a, now);
+}
+static void ArmKeepSelection(BYTE* base) {
+    g_libKeepSel = Cfg(L"vgui_library_keep_selection", 1) != 0;
+    if (!g_libKeepSel) return;
+    static const BYTE ss[] = { 0x56, 0x8B, 0xF1, 0x57, 0x6A, 0x01, 0xC6, 0x86, 0xC8, 0x03, 0x00, 0x00, 0x01, 0xE8 };
+    bool ok = CheckRootActivate(base) && ((void**)(base + RVA_UI_RootVtbl0))[0x3D4 / 4] == base + 0x24D060 &&
+              !memcmp(base + 0x24D060, ss, sizeof(ss)) &&
+              Hook(base + 0x24D060, (void*)&RootShowSmall_Hook, &g_rootShowSmallOrig, "root ShowSmallMode") &&
+              Hook(base + RVA_UI_RootActivate, (void*)&RootActivate_Hook, &g_rootActivateOrig, "root Activate") &&
+              MH_EnableHook(base + 0x24D060) == MH_OK && MH_EnableHook(base + RVA_UI_RootActivate) == MH_OK;
+    if (!ok) { g_libKeepSel = false; Log("vgui-library: root dialog code differs - the selection is not kept across Small Mode"); return; }
+    Log("vgui-library: Large Mode's selection kept across Small Mode");
 }
 static void GvZoomCfg(int z) {                     // the user config's "zoom"
     if (z <= 0) return;
@@ -13720,6 +13763,7 @@ static void ArmVguiLibrary(BYTE* base) {
     ArmLibToolsFilter(base);              // Tools in the filter menu
     ArmLibTabFilters(base);               // the Library tab's menu = the filter menu (vgui_library_tab_filters)
     ArmMiniFilters(base);                 // Small Mode's filter menu: Tools / Downloads (options, off by default)
+    ArmKeepSelection(base);               // Large Mode's selection after a trip to Small Mode
     ArmDlFilterText(base);                // "Downloads" on the filter button on the Downloads page
     g_libStopBtn = Cfg(L"vgui_library_stop_button", 0) != 0;
     if (g_libStopBtn) {
