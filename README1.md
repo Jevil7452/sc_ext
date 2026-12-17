@@ -16,7 +16,7 @@ Options marked "NOT in the original client" add something no Valve client had; t
 
 - Steam API v23: current SteamClient / interface versions for current-SDK games (adapters, register_interfaces, client_exports, steamui_api_version - all on)
 
-- ZSTD depot chunks: updated games download again (zstd=1; needs libzstd.dll)
+- ZSTD depot chunks: updated games download again (zstd=1; needs libzstd.dll). If libzstd.dll is missing, is a 64-bit build, or cannot be loaded, a warning box says so at startup (zstd_missing_warning=1), as those downloads would stop partway and never finish. It is shown from its own thread, so Steam starts behind it. Log: "zstd: ... is not there", "... is a 64-bit build", "failed to load ...".
 
 - Workshop downloads: retired UGC details request bridged to Cloud.GetFileDetails (ugc_bridge=1)
 

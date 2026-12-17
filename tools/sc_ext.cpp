@@ -478,18 +478,64 @@ static ZSTD_getErrorName_t g_ZSTD_getErrorName;
 static RtlComputeCrc32_t   g_RtlComputeCrc32;
 static INIT_ONCE           g_zstdOnce = INIT_ONCE_STATIC_INIT;
 
+// why libzstd.dll could not be used (for the warning): 0 fine, 1 not there, 2 a 64-bit build,
+// 3 LoadLibrary failed (g_zstdErr), 4 not a libzstd (no ZSTD_decompress / ZSTD_isError)
+static int   g_zstdState;
+static DWORD g_zstdErr;
 static BOOL CALLBACK LoadZstdOnce(PINIT_ONCE, PVOID, PVOID*) {
-    // Loaded lazily (first zstd chunk), never under the loader lock.
+    // Loaded on the warning thread at startup, or lazily (first zstd chunk) - never under the loader lock.
     WCHAR path[MAX_PATH];
     lstrcpyW(path, g_dir); lstrcatW(path, L"libzstd.dll");
+    if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) {
+        g_zstdState = 1; g_zstdErr = GetLastError();
+        Log("zstd: %ls is not there (%lu) - zstd-compressed downloads will not finish", path, g_zstdErr);
+        return TRUE;
+    }
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f != INVALID_HANDLE_VALUE) {                                  // the PE header's machine: 8664h is a 64-bit build
+        BYTE hdr[0x200]; DWORD got = 0;
+        if (ReadFile(f, hdr, sizeof(hdr), &got, nullptr) && got >= 0x40 && hdr[0] == 'M' && hdr[1] == 'Z') {
+            DWORD pe = *(DWORD*)(hdr + 0x3C);
+            if (pe + 6 <= got && !memcmp(hdr + pe, "PE\0\0", 4) && *(WORD*)(hdr + pe + 4) == 0x8664) {
+                CloseHandle(f);
+                g_zstdState = 2;
+                Log("zstd: %ls is a 64-bit build - the 32-bit one is needed", path);
+                return TRUE;
+            }
+        }
+        CloseHandle(f);
+    }
     HMODULE z = LoadLibraryExW(path, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
-    if (!z) { Log("zstd: failed to load %ls (%lu)", path, GetLastError()); return TRUE; }
+    if (!z) { g_zstdState = 3; g_zstdErr = GetLastError(); Log("zstd: failed to load %ls (%lu)", path, g_zstdErr); return TRUE; }
     g_ZSTD_isError      = (ZSTD_isError_t)GetProcAddress(z, "ZSTD_isError");
     g_ZSTD_getErrorName = (ZSTD_getErrorName_t)GetProcAddress(z, "ZSTD_getErrorName");
     auto d              = (ZSTD_decompress_t)GetProcAddress(z, "ZSTD_decompress");
-    if (d && g_ZSTD_isError) { g_ZSTD_decompress = d; Log("zstd: loaded %ls", path); }
-    else Log("zstd: libzstd.dll is missing exports");
+    if (d && g_ZSTD_isError) { g_ZSTD_decompress = d; g_zstdState = 0; Log("zstd: loaded %ls", path); }
+    else { g_zstdState = 4; Log("zstd: libzstd.dll is missing exports"); }
     return TRUE;
+}
+// zstd_missing_warning (on by default): when zstd support is on and libzstd.dll cannot be used,
+// a message box says so once, at startup, from its own thread (Steam carries on behind it).
+static DWORD WINAPI ZstdWarnThread(LPVOID) {
+    InitOnceExecuteOnce(&g_zstdOnce, LoadZstdOnce, nullptr, nullptr);
+    if (g_ZSTD_decompress) return 0;
+    static WCHAR path[MAX_PATH], why[512], text[2048];
+    lstrcpyW(path, g_dir); lstrcatW(path, L"libzstd.dll");
+    switch (g_zstdState) {
+    case 1:  wsprintfW(why, L"libzstd.dll is missing from the Steam folder:\n%s", path); break;
+    case 2:  wsprintfW(why, L"libzstd.dll in the Steam folder is a 64-bit build:\n%s\n\nSteam's download code is 32-bit, so it needs the 32-bit libzstd.dll.", path); break;
+    case 4:  wsprintfW(why, L"libzstd.dll in the Steam folder does not look like zstd's library (it has no ZSTD_decompress):\n%s", path); break;
+    default: wsprintfW(why, L"libzstd.dll in the Steam folder could not be loaded (error %lu):\n%s", g_zstdErr, path); break;
+    }
+    wsprintfW(text,
+        L"%s\n\n"
+        L"Without it, games whose downloads use zstd-compressed chunks (most newer and recently updated games) "
+        L"stop downloading partway, or do not start, and never finish. Games with older downloads are not affected.\n\n"
+        L"Get the 32-bit libzstd.dll from the official zstd release (the win32 zip, https://github.com/facebook/zstd/releases), "
+        L"put it in the Steam folder next to steam.exe, and restart Steam.\n\n"
+        L"To stop this warning, set zstd_missing_warning=0 in sc_ext.ini.", why);
+    MessageBoxW(nullptr, text, L"sc_ext - libzstd.dll", MB_OK | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST);
+    return 0;
 }
 
 static int UnpackVSZa(const uint8_t* p, uint32_t cb, void* out, uint32_t cbMax) {
@@ -17744,7 +17790,10 @@ static void OnSteamclient(BYTE* base) {
         g_EnsureCapacity  = (EnsureCapacity_t)(g_sc + RVA_EnsureCapacity);
         g_SeekPut         = (SeekPut_t)(g_sc + RVA_SeekPut);
         g_RtlComputeCrc32 = (RtlComputeCrc32_t)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlComputeCrc32");
-        Hook(CheckTarget(T_Unpack, "Unpack"), (void*)Unpack_Hook, (void**)&Unpack_Orig, "Unpack (VSZa)");
+        if (Hook(CheckTarget(T_Unpack, "Unpack"), (void*)Unpack_Hook, (void**)&Unpack_Orig, "Unpack (VSZa)") &&
+            Cfg(L"zstd_missing_warning", 1)) {
+            if (HANDLE t = CreateThread(nullptr, 0, ZstdWarnThread, nullptr, 0, nullptr)) CloseHandle(t);
+        }
     }
     if (g_isSteam && Cfg(L"redirect_game_steamclient", 1)) RedirectGameSteamclient();
     if (g_isSteam && Cfg(L"ugc_bridge", 1)) SetupUgcBridge();
