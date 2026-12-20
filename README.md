@@ -114,6 +114,8 @@ My personal recommendations for some settings:
 
 `vgui_smallmode_downloads_filter=1` - adds the Downloads filter to small mode's library filters
 
+`vgui_friends_snooze=1` - adds Snooze as a selectable status
+
 # Bugs and feature requests
 
 Report them here in the Issues tab. Send the game if it is relevant, however if it is not a free game you'll most likely want to also upload the log file. Delete the old file and let it create a new one, reproduce the bug and upload it here.
