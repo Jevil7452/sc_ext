@@ -116,6 +116,14 @@ My personal recommendations for some settings:
 
 `vgui_friends_snooze=1` - adds Snooze as a selectable status
 
+# Theming
+
+Since this project restores the old VGui user interface, most VGui skins should work with this too.
+
+Some places where you can find skins:
+
+* https://gamebanana.com/mods/cats/1577
+
 # Bugs and feature requests
 
 Report them here in the Issues tab. Send the game if it is relevant, however if it is not a free game you'll most likely want to also upload the log file. Delete the old file and let it create a new one, reproduce the bug and upload it here.
