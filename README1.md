@@ -112,6 +112,8 @@ Options marked "NOT in the original client" add something no Valve client had; t
 
 - End-of-support banner counts below 0 (vgui_eol_countdown_negative=0)
 
+- Snooze as a status you can pick, after Away, in the VGui Friends menus and the overlay (vgui_friends_snooze=0, overlay_friends_snooze=1)
+
 - Crashes to Windows Error Reporting (crash_wer=0)
 
 **Diagnostics (sc_ext.log)**
@@ -303,6 +305,21 @@ Off: vgui_uninstall=0.  Log: "vgui-uninstall: ON ..." at startup.
 The VGui Friends list (-nofriendsui) lives in friendsui.dll. Its status menu builder already contains an "Invisible" item (status 7, "#Friends_invisible"), but adds it only when the new friends UI is active - and in that layout it drops Away, Busy, Looking to Play/Trade and Offline. sc_ext patches friendsui.dll as it loads so the classic menu shows Invisible right above Offline, with the usual check mark when you are invisible. The status handler and the status name table already handle Invisible, so nothing else changes. Only the July 2023 friendsui.dll is patched (checked byte for byte). The main window's Friends menu (regular and mini mode) gets the same: steam.menu already defines Invisible between Busy and Offline, and the menu updater already checks it when you are invisible, but in the classic layout it hides the item. sc_ext hooks that menu updater and shows the item again after each update; the first time, it logs the Friends menu's items ("vgui-friends-invisible: main window menu bar ..."). The in-game overlay's Friends window is the same friendsui.dll, running inside GameOverlayUI.exe, which sc_ext is not otherwise part of (the overlay loads the plain steamclient.dll). steam.exe starts the overlay suspended, loads sc_ext.dll into it, then lets it run; in the overlay sc_ext does nothing but this friendsui patch. Log (steam.exe): "overlay: sc_ext loaded into the overlay process"; then lines from GameOverlayUI.exe. Overlay only off: overlay_friends_invisible=0.
 
 Off: vgui_friends_invisible=0 (all of these menus).  Log: "vgui-friends-invisible: ON ..." once for the main window menu and once when the Friends UI module loads.
+
+## VGUI FRIENDS: SNOOZE STATUS
+
+*vgui_friends_snooze, off by default; NOT in the original client*
+
+Snooze (persona state 4) is the status the client sets by itself after a few hours idle; no client let you pick it. With vgui_friends_snooze=1 it is offered right after Away:
+
+- VGui Friends list (-nofriendsui), status menu: friendsui.dll already names state 4 "#Friends_snooze", and its status command goes straight to IClientFriends::SetPersonaState, so sc_ext adds one more item to the menu, built the same way as Away (status 4). Away used to carry the check mark for Snooze as well; now Snooze has it.
+- Main window Friends menu (regular and mini): steam.menu is not changed on disk. As the menu file is read, sc_ext adds a Snooze entry (text "#Friends_snooze", steam://friends/status/snooze) after Friends > Away, unless the file already has one. After each menu update Snooze gets the check mark when you are snoozing, instead of Away. Choosing it calls SetPersonaState(4) on SteamUI's own friends interface.
+- steam://friends/status/snooze also works where the other steam://friends/status/ commands do (friendsui's handler).
+- In-game overlay: the overlay's Friends window gets the same item (overlay_friends_snooze=1; it loads sc_ext into GameOverlayUI.exe, as overlay_friends_invisible does).
+
+Only the July 2023 friendsui.dll and SteamUI.dll are patched (checked byte for byte). Whether Steam keeps a Snooze you picked yourself, or switches you back to Online when you are active again, is up to the client and Steam's servers.
+
+Log: "vgui-friends-snooze: ON ..." once for the main window menu and once when the Friends UI module loads; "vgui-friends-snooze: main window menu file - Snooze added after Friends > Away"; "vgui-friends-snooze: ... SetPersonaState(4)" when you pick it.
 
 ## VGUI FRIENDS: NO WEB POP-UPS
 

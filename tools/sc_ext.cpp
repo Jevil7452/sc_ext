@@ -14259,6 +14259,9 @@ static bool  g_vguiSoundtracks;
 // Players dialog (friendsui 7C806, current / recent players tabs). With vgui_menu_players on,
 // the menu item asks for that instead.
 static bool  g_menuHidden, g_menuPlayers, g_menuHiddenOk;
+static bool  g_fuiSnooze;       // vgui_friends_snooze (ArmFriendsSnooze, ArmMenuSnooze, FriendsMenuUpd_Hook)
+static bool  g_uiSnoozeOk;      // the main window's Friends menu got Snooze (ArmMenuSnooze)
+static bool UiSetSnooze();
 static const DWORD RVA_UI_RootShowLibrary = 0x24D170, RVA_UI_NavSetFilterPanel = 0x4E87F0, RVA_UI_NavVtbl = 0xAC0CAC;
 static const int   VT_RootShowLibrary = 0x35C, VT_NavSetFilterPanel = 0x27C, kRootNav = 0x3B8;
 static bool MenuUrlIs(const char* url, const char* want) {
@@ -14822,6 +14825,7 @@ static void __fastcall MenuShellCmd_Hook(void* menu, void* edx, const char* url)
         Log("vgui-menu: View > Players - the VGui Players dialog (steam://friends/oldplayers)");
         url = "steam://friends/oldplayers";
     }
+    if (g_uiSnoozeOk && MenuUrlIs(url, "steam://friends/status/snooze") && UiSetSnooze()) return;
     if (g_vguiSoundtracks && MenuUrlIs(url, "steam://open/library/view/soundtracks")) {
         void* root = ((Getter_t)(g_uiBase + RVA_LIB_RootDlg))();
         if (root && VSLOT(root, VT_RootShowMusic) == g_uiBase + RVA_UI_RootShowMusic) {
@@ -14844,7 +14848,7 @@ static void SetupVguiSoundtracks() {
     if (!vgui) { g_vguiSoundtracks = g_menuHidden = g_menuPlayers = g_menuSysReport = false; Log("vgui-soundtracks: -vgui not active - left alone"); }
 }
 static void ArmVguiSoundtracks(BYTE* base) {
-    if ((!g_vguiSoundtracks && !g_menuHidden && !g_menuPlayers && !g_menuSysReport) || !CheckUiTable(base)) return;   // (also sets g_uiBase)
+    if ((!g_vguiSoundtracks && !g_menuHidden && !g_menuPlayers && !g_menuSysReport && !g_fuiSnooze) || !CheckUiTable(base)) return;   // (also sets g_uiBase)
     struct Sig { DWORD rva; BYTE b[14]; int n; };
     static const Sig sigs[] = {
         { RVA_UI_MenuShellCmd,   { 0x55, 0x8B, 0xEC, 0x56, 0x8B, 0x75, 0x08, 0x68 }, 8 },          // ShellCmd(url): "steam://" ...
@@ -15506,11 +15510,17 @@ static bool g_fuiHideWebTips;     // vgui_friends_hide_web_popups (ArmFriendsWeb
 static void SetupVguiFriendsInvisible() {
     g_fuiHideWebTips = Cfg(L"vgui_friends_hide_web_popups", 0) != 0;
     g_fuiInvisible = Cfg(L"vgui_friends_invisible", 1) != 0;
+    g_fuiSnooze = Cfg(L"vgui_friends_snooze", 0) != 0;
     if (g_fuiInvisible) Log("vgui-friends-invisible: requested");
+    if (g_fuiSnooze) Log("vgui-friends-snooze: requested");
     // the overlay's Friends window is the same friendsui.dll, in GameOverlayUI.exe
-    if (g_isSteam) g_overlayInject = g_fuiInvisible && Cfg(L"overlay_friends_invisible", 1) != 0;
+    if (g_isSteam) g_overlayInject = (g_fuiInvisible && Cfg(L"overlay_friends_invisible", 1) != 0) ||
+                                     (g_fuiSnooze && Cfg(L"overlay_friends_snooze", 1) != 0);
     // in the overlay itself: only when steam.exe's settings would want it there too
-    if (g_isOverlay) g_fuiInvisible = g_fuiInvisible && Cfg(L"overlay_friends_invisible", 1) != 0;
+    if (g_isOverlay) {
+        g_fuiInvisible = g_fuiInvisible && Cfg(L"overlay_friends_invisible", 1) != 0;
+        g_fuiSnooze = g_fuiSnooze && Cfg(L"overlay_friends_snooze", 1) != 0;
+    }
 }
 
 static bool FuiBytes(BYTE* at, const BYTE* expect, int n) {
@@ -15640,6 +15650,106 @@ static void ArmFriendsInvisible(BYTE* base) {
     FlushInstructionCache(GetCurrentProcess(), base + FUI_RVA_JmpTail, FUI_RVA_OffBlock + 7 - FUI_RVA_JmpTail);
     Log("vgui-friends-invisible: ON - the Friends status menu offers Invisible above Offline (friendsui at %s)", P(base).s);
 }
+
+// ---------------------------------------------------------------------------
+// vgui_friends_snooze: "Snooze" (EPersonaState 4) as a selectable status, right after Away.
+// Snooze is the state the client sets by itself after a few hours idle; no client offered it
+// in a menu. friendsui (July 2023) already names state 4 "#Friends_snooze" and its status
+// command (UserChangeStatus status=N) goes straight to IClientFriends::SetPersonaState(N),
+// so the item only has to be added:
+//   0x74899  push 10h; call new   (start of the Busy block, right after Away) -> jmp cave
+//   cave:    FuiAddSnooze(menu=edi, state=esi) - an item built exactly like Away's
+//            (KeyValues "UserChangeStatus" status=4, AddMenuItem vt 23Ch, SetCheckable,
+//            SetChecked), then the replaced "push 10h; call new" and back to 0x748A0.
+//   0x74880  cmp esi,4 -> cmp esi,3   (Away was checked for Snooze too; now Snooze is)
+// steam://friends/status/snooze: friendsui's steam://friends/ handler (0x7C2E0) knows
+// online/offline/busy/away/invisible; "snooze" is added the same way (vt 10h with 4).
+// Not in any client; off by default.
+// ---------------------------------------------------------------------------
+static const DWORD FUI_RVA_BusyNew = 0x74899, FUI_RVA_BusyAfterNew = 0x748A0, FUI_RVA_AwayCmp4 = 0x74880,
+                   FUI_RVA_KvCtor = 0x1A78C0, FUI_RVA_StatusTarget = 0x4C70E0, FUI_RVA_UrlHandler = 0x7C2E0,
+                   FUI_RVA_FriendsGetter = 0x49900;
+static LONG g_doneFuiSnooze;
+static BYTE* g_fuiSnzBase;
+static void** g_fuiSnzFriends;     // friendsui's IClientFriends pointer (the getter's global)
+using FuiUrl_t = void (__fastcall*)(BYTE*, void*, const char*, const char*);
+static FuiUrl_t g_fuiUrlOrig;
+
+static void __cdecl FuiAddSnooze(BYTE* menu, int state) {
+    BYTE* b = g_fuiSnzBase;
+    void* kv = ((void* (__cdecl*)(size_t))(b + FUI_RVA_New))(0x10);
+    if (kv) ((void (__fastcall*)(void*, void*, const char*, const char*, int))(b + FUI_RVA_KvCtor))(kv, nullptr, "UserChangeStatus", "status", 4);
+    int id = ((int (__fastcall*)(BYTE*, void*, const char*, const char*, void*, void*, void*))VSLOT(menu, 0x23C))(
+        menu, nullptr, "Snooze", "#Friends_snooze", kv, *(void**)(b + FUI_RVA_StatusTarget), nullptr);
+    ((void (__fastcall*)(BYTE*, void*, int, bool))(b + FUI_RVA_SetCheckable))(menu, nullptr, id, false);
+    ((void (__fastcall*)(BYTE*, void*, int, bool))(b + FUI_RVA_SetChecked))(menu, nullptr, id, state == 4);
+    static LONG logged;
+    if (!InterlockedExchange(&logged, 1)) Log("vgui-friends-snooze: Friends status menu - Snooze added after Away (current state %d)", state);
+}
+
+static void __fastcall FuiUrl_Hook(BYTE* self, void* edx, const char* cmd, const char* arg) {
+    if (cmd && arg && !lstrcmpiA(cmd, "status") && !lstrcmpiA(arg, "snooze")) {
+        void* fr = *g_fuiSnzFriends;
+        Log("vgui-friends-snooze: steam://friends/status/snooze - SetPersonaState(4)%s", fr ? "" : " - no friends interface");
+        if (fr) ((void (__fastcall*)(void*, void*, int))VSLOT(fr, 0x10))(fr, nullptr, 4);
+        return;
+    }
+    g_fuiUrlOrig(self, edx, cmd, arg);
+}
+
+static void ArmFriendsSnooze(BYTE* base) {
+    if (!g_fuiSnooze || InterlockedExchange(&g_doneFuiSnooze, 1)) return;
+    const DWORD fb = 0x10000000;                     // friendsui's preferred base (absolute operands)
+    auto abs32 = [&](DWORD rva, DWORD prefRva) { return *(DWORD*)(base + rva) == (DWORD)(uintptr_t)(base + prefRva); };
+    static const BYTE kBusyNew[12] = { 0x6A, 0x10, 0xE8, 0xF0, 0x32, 0x03, 0x00, 0x8B, 0xC8, 0x83, 0xC4, 0x04 };
+    static const BYTE kAwayCmp[10] = { 0x83, 0xFE, 0x03, 0x74, 0x09, 0x83, 0xFE, 0x04, 0x74, 0x04 };
+    static const BYTE kKvCtor[8]   = { 0x55, 0x8B, 0xEC, 0x56, 0x8B, 0x75, 0x08, 0x33 };
+    static const BYTE kUrl[12]     = { 0x55, 0x8B, 0xEC, 0x64, 0xA1, 0x00, 0x00, 0x00, 0x00, 0x6A, 0xFF, 0x68 };
+    static const BYTE kUrlAway[11] = { 0xE8, 0xFB, 0xCF, 0xFC, 0xFF, 0x6A, 0x03, 0x8B, 0xC8, 0x8B, 0x10 };   // call getter; push 3; ... (status/away)
+    static const BYTE kCheckable[6] = { 0x55, 0x8B, 0xEC, 0x8B, 0x45, 0x08 };
+    static const BYTE kChecked[8]   = { 0x55, 0x8B, 0xEC, 0x8B, 0x45, 0x08, 0x8B, 0x89 };
+    (void)fb;
+    bool menuOk = FuiBytes(base + FUI_RVA_BusyNew, kBusyNew, 12) && FuiBytes(base + FUI_RVA_AwayCmp4 - 5, kAwayCmp, 10) &&
+                  FuiBytes(base + FUI_RVA_KvCtor, kKvCtor, 8) && FuiBytes(base + FUI_RVA_SetCheckable, kCheckable, 6) &&
+                  FuiBytes(base + FUI_RVA_SetChecked, kChecked, 8) &&
+                  base[0x7484C] == 0xFF && base[0x7484D] == 0x35 && abs32(0x7484E, FUI_RVA_StatusTarget) &&   // push [target]
+                  base[0x74860] == 0x68 && abs32(0x74861, 0x3A8920) &&                                        // push "#Friends_away"
+                  !lstrcmpA((const char*)(base + 0x3A8920), "#Friends_away");
+    bool urlOk = FuiBytes(base + FUI_RVA_UrlHandler, kUrl, 12) && FuiBytes(base + 0x7C900, kUrlAway, 11) &&
+                 base[FUI_RVA_FriendsGetter] == 0xA1 && base[FUI_RVA_FriendsGetter + 5] == 0xC3 &&
+                 !lstrcmpA((const char*)(base + 0x3A7D34), "away") && base[0x7C8F1] == 0x68 && abs32(0x7C8F2, 0x3A7D34);
+    if (!menuOk && !urlOk) { Log("vgui-friends-snooze: friendsui.dll does not match the July 2023 build - not patched"); return; }
+    g_fuiSnzBase = base;
+    if (urlOk) {
+        g_fuiSnzFriends = (void**)(uintptr_t)*(DWORD*)(base + FUI_RVA_FriendsGetter + 1);
+        void* tgt = base + FUI_RVA_UrlHandler;
+        if (Hook(tgt, (void*)FuiUrl_Hook, (void**)&g_fuiUrlOrig, "vgui-friends-snooze: steam://friends/ handler") && MH_EnableHook(tgt) == MH_OK)
+            Log("vgui-friends-snooze: steam://friends/status/snooze handled");
+    } else Log("vgui-friends-snooze: steam://friends/ handler differs - steam://friends/status/snooze not added");
+    if (!menuOk) { Log("vgui-friends-snooze: status menu code differs - Friends window menu not patched"); return; }
+    BYTE* cave = (BYTE*)VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!cave) { Log("vgui-friends-snooze: VirtualAlloc failed (%lu)", GetLastError()); return; }
+    BYTE* c = cave;
+    auto rel = [&](BYTE op, const void* target) {
+        *c++ = op; *(int32_t*)c = (int32_t)((const BYTE*)target - (c + 4)); c += 4;
+    };
+    *c++ = 0x60;                                   // pushad
+    *c++ = 0x56;                                   // push esi            (current state)
+    *c++ = 0x57;                                   // push edi            (menu)
+    rel(0xE8, (void*)&FuiAddSnooze);               // call FuiAddSnooze
+    *c++ = 0x83; *c++ = 0xC4; *c++ = 0x08;         // add esp,8
+    *c++ = 0x61;                                   // popad
+    *c++ = 0x6A; *c++ = 0x10;                      // push 10h            (Busy block, as replaced)
+    rel(0xE8, base + FUI_RVA_New);                 // call new
+    rel(0xE9, base + FUI_RVA_BusyAfterNew);        // jmp back into the Busy block
+    FlushInstructionCache(GetCurrentProcess(), cave, c - cave);
+    BYTE jmp[7]; jmp[0] = 0xE9; *(int32_t*)(jmp + 1) = (int32_t)(cave - (base + FUI_RVA_BusyNew + 5)); jmp[5] = 0x90; jmp[6] = 0x90;
+    static const BYTE cmp4[3] = { 0x83, 0xFE, 0x04 }, cmp3[3] = { 0x83, 0xFE, 0x03 };
+    if (!PatchBytes(base + FUI_RVA_BusyNew, kBusyNew, jmp, 7, "vgui-friends-snooze")) return;
+    PatchBytes(base + FUI_RVA_AwayCmp4, cmp4, cmp3, 3, "vgui-friends-snooze: Away check mark");
+    FlushInstructionCache(GetCurrentProcess(), base + FUI_RVA_AwayCmp4, FUI_RVA_BusyNew + 7 - FUI_RVA_AwayCmp4);
+    Log("vgui-friends-snooze: ON - the Friends status menu offers Snooze after Away (friendsui at %s)", P(base).s);
+}
 #endif
 
 #if !SC_X64
@@ -15703,15 +15813,116 @@ static void LogFriendsMenu(BYTE* mb) {
         g_newFriendsUI ? (int)g_newFriendsUI() : -1);
 }
 
+// vgui_friends_snooze, main window side:
+//  - the menu file loader (RVA 0x864C20) reads steam.menu into KeyValues and then builds the
+//    menus from it (0x864D07: test esi,esi; jne; push 10h). There a stub adds
+//        Snooze { text="#Friends_snooze" shellcmd="steam://friends/status/snooze" checkable=1 autocheck=0 }
+//    to the Friends menu right after Away (KeyValues peer link at +0Ch), when the file has a
+//    Friends > Away entry and no Snooze of its own.
+//  - the updater above checks "away" for state 4 (its switch maps 3 and 4 to Away); after it
+//    runs, Snooze gets the check mark instead.
+//  - steam://friends/status/snooze from the menu: IClientFriends::SetPersonaState(4) on
+//    SteamUI's own friends interface (getter 0x1A38E0, vt 10h - as the persona-state dropdown
+//    at 0x387AD0 does), in MenuShellCmd_Hook; friendsui's handler takes the URL otherwise.
+static const DWORD RVA_UI_MenuLoadBuild = 0x864D07, RVA_UI_MenuLoadMenus = 0x864D2A, RVA_UI_MenuLoadNew = 0x864D0D,
+                   RVA_UI_FriendsIface = 0x1A38E0, RVA_UI_MenuBarSetItemChecked = 0x865450;
+static BYTE* g_uiSnzBase;
+extern "C" DWORD g_snzKvMenus __asm__("g_snzKvMenus");
+extern "C" DWORD g_snzKvNew __asm__("g_snzKvNew");
+DWORD g_snzKvMenus, g_snzKvNew;
+using MBSetItemChecked_t = void (__fastcall*)(BYTE* mb, void* edx, const char* name, bool on);
+static void* UiFriendsIface() {
+    if (!g_uiSnzBase) return nullptr;
+    void* (*get)() = (void* (*)())(g_uiSnzBase + RVA_UI_FriendsIface);
+    return get();
+}
+static bool UiSetSnooze() {
+    void* fr = UiFriendsIface();
+    if (!fr) return false;
+    Log("vgui-friends-snooze: Friends > Snooze - SetPersonaState(4)");
+    ((void (__fastcall*)(void*, void*, int))VSLOT(fr, 0x10))(fr, nullptr, 4);
+    return true;
+}
+extern "C" void __cdecl MenuKvAddSnooze(void* root) __asm__("MenuKvAddSnooze");
+extern "C" void __cdecl MenuKvAddSnooze(void* root) {
+    if (!root) return;
+    using FindKey_t = void* (__fastcall*)(void*, void*, const char*);
+    FindKey_t find = (FindKey_t)UiF(F_KV_FindKey);
+    void* fr = find(root, nullptr, "Friends");
+    void* away = fr ? find(fr, nullptr, "Away") : nullptr;
+    if (!away || find(fr, nullptr, "Snooze")) return;
+    void* kv = KvNew("Snooze");
+    if (!kv) return;
+    KvSetStr(kv, "text", "#Friends_snooze");
+    KvSetStr(kv, "shellcmd", "steam://friends/status/snooze");
+    KvSetInt(kv, "checkable", 1);
+    KvSetInt(kv, "autocheck", 0);
+    *(void**)((BYTE*)kv + 0xC) = *(void**)((BYTE*)away + 0xC);    // peer chain: Away -> Snooze -> (next)
+    *(void**)((BYTE*)away + 0xC) = kv;
+    Log("vgui-friends-snooze: main window menu file - Snooze added after Friends > Away");
+}
+// replaces "test esi,esi; jne menus; push 10h" (esi = the loaded KeyValues)
+extern "C" __attribute__((naked)) void MenuKvStub() {
+    __asm__ volatile(
+        "pushal\n\t"
+        "pushl %esi\n\t"
+        "calll MenuKvAddSnooze\n\t"
+        "addl $4, %esp\n\t"
+        "popal\n\t"
+        "testl %esi, %esi\n\t"
+        "jz 1f\n\t"
+        "jmpl *g_snzKvMenus\n\t"
+        "1:\n\t"
+        "pushl $0x10\n\t"
+        "jmpl *g_snzKvNew\n\t");
+}
+
 static void __cdecl FriendsMenuUpd_Hook(void* dlg, BYTE* mb) {
     g_fmUpdOrig(dlg, mb);
     if (!mb) return;
-    g_mbSetItemVisible(mb, nullptr, "invisible", true);
-    LogFriendsMenu(mb);
+    if (g_fuiInvisible) g_mbSetItemVisible(mb, nullptr, "invisible", true);
+    if (g_uiSnoozeOk) {
+        BYTE* b = g_uiSnzBase;
+        void* fr = UiFriendsIface();
+        if (fr) {
+            DWORD lo = *(DWORD*)(uintptr_t)*(DWORD*)(b + 0x250187), hi = *(DWORD*)(uintptr_t)*(DWORD*)(b + 0x250181);
+            int st = ((int (__fastcall*)(void*, void*, DWORD, DWORD))VSLOT(fr, 0x30))(fr, nullptr, lo, hi);
+            MBSetItemChecked_t chk = (MBSetItemChecked_t)(b + RVA_UI_MenuBarSetItemChecked);
+            chk(mb, nullptr, "snooze", st == 4);
+            if (st == 4) chk(mb, nullptr, "away", false);
+        }
+    }
+    if (g_fuiInvisible) LogFriendsMenu(mb);
+}
+
+static void ArmMenuSnooze(BYTE* base) {
+    const DWORD pb = 0x3A000000;   // SteamUI's preferred base (absolute operands)
+    auto abs32 = [&](DWORD rva, DWORD prefVa) { return *(DWORD*)(base + rva) == (DWORD)(uintptr_t)(base + (prefVa - pb)); };
+    static const BYTE kBuild[6]  = { 0x85, 0xF6, 0x75, 0x1F, 0x6A, 0x10 };              // test esi,esi; jne menus; push 10h
+    static const BYTE kChecked[9] = { 0x55, 0x8B, 0xEC, 0x56, 0x57, 0x8B, 0xF9, 0x33, 0xF6 };
+    bool ok = !memcmp(base + RVA_UI_MenuLoadBuild, kBuild, 6) && base[RVA_UI_MenuLoadNew] == 0xE8 &&
+              base[0x864C8F] == 0x68 && !lstrcmpA((const char*)(uintptr_t)*(DWORD*)(base + 0x864C90), "menubar") &&
+              !memcmp(base + RVA_UI_MenuBarSetItemChecked, kChecked, 9) &&
+              base[RVA_UI_FriendsIface] == 0xA1 && base[RVA_UI_FriendsIface + 5] == 0xC3 &&
+              base[0x25017F] == 0xFF && base[0x250180] == 0x35 && abs32(0x250181, 0x3ACF1DE9) &&       // push [steamid hi]
+              base[0x250185] == 0xFF && base[0x250186] == 0x35 && abs32(0x250187, 0x3ACF1DE5) &&       // push [steamid lo]
+              base[0x25018D] == 0x8B && base[0x25018E] == 0x51 && base[0x25018F] == 0x30 &&            // GetFriendPersonaState (vt 30h)
+              base[0x387C8F] == 0xFF && base[0x387C90] == 0x52 && base[0x387C91] == 0x10 &&            // SetPersonaState (vt 10h)
+              *(DWORD*)(base + 0x387C86) == (DWORD)(RVA_UI_FriendsIface - 0x387C8A);                   // call getter
+    if (!ok) { Log("vgui-friends-snooze: SteamUI menu code differs - main window Friends menu not patched"); return; }
+    if (!CheckUiTable(base)) { Log("vgui-friends-snooze: SteamUI helper table differs - main window Friends menu not patched"); return; }
+    g_uiSnzBase = base;
+    g_snzKvMenus = (DWORD)(uintptr_t)(base + RVA_UI_MenuLoadMenus);
+    g_snzKvNew = (DWORD)(uintptr_t)(base + RVA_UI_MenuLoadNew);
+    BYTE jmp[6]; jmp[0] = 0xE9; *(int32_t*)(jmp + 1) = (int32_t)((BYTE*)&MenuKvStub - (base + RVA_UI_MenuLoadBuild + 5)); jmp[5] = 0x90;
+    if (!PatchBytes(base + RVA_UI_MenuLoadBuild, kBuild, jmp, 6, "vgui-friends-snooze: menu file loader")) return;
+    FlushInstructionCache(GetCurrentProcess(), base + RVA_UI_MenuLoadBuild, 6);
+    g_uiSnoozeOk = true;
 }
 
 static void ArmFriendsMenuInvisible(BYTE* base) {
-    if (!g_fuiInvisible) return;
+    if (g_fuiSnooze) ArmMenuSnooze(base);
+    if (!g_fuiInvisible && !g_uiSnoozeOk) return;
     const BYTE* helper = base + RVA_UI_MenuBarSetItemVisible;
     static const BYTE kHelper[9] = { 0x55, 0x8B, 0xEC, 0x56, 0x57, 0x8B, 0xF9, 0x33, 0xF6 };
     static const BYTE kGate[7]   = { 0x80, 0x3D, 0x5C, 0xBA, 0xCE, 0x3A, 0x00 };
@@ -15731,7 +15942,10 @@ static void ArmFriendsMenuInvisible(BYTE* base) {
         }
     if (!Hook(tgt, (void*)FriendsMenuUpd_Hook, (void**)&g_fmUpdOrig, "vgui-friends-invisible: Friends menu updater")) return;
     MH_STATUS st = MH_EnableHook(tgt);
-    if (st == MH_OK) Log("vgui-friends-invisible: ON - main window Friends menu (regular and mini) shows Invisible above Offline");
+    if (st == MH_OK) {
+        if (g_fuiInvisible) Log("vgui-friends-invisible: ON - main window Friends menu (regular and mini) shows Invisible above Offline");
+        if (g_uiSnoozeOk) Log("vgui-friends-snooze: ON - main window Friends menu (regular and mini) shows Snooze after Away");
+    }
     else             Log("vgui-friends-invisible: MH_EnableHook failed (%d)", (int)st);
 }
 
@@ -18030,7 +18244,7 @@ static VOID CALLBACK DllNotification(ULONG reason, const DLL_NOTIF_DATA* d, PVOI
     if (reason != 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */ || !d) return;
 #if !SC_X64
     if (g_isOverlay) {   // overlay process: only the friendsui patch and the CEF command translation
-        if (NameIs(d->BaseDllName, L"friendsui.dll")) { ArmFriendsInvisible((BYTE*)d->DllBase); ArmFriendsWebTips((BYTE*)d->DllBase); }
+        if (NameIs(d->BaseDllName, L"friendsui.dll")) { ArmFriendsInvisible((BYTE*)d->DllBase); ArmFriendsWebTips((BYTE*)d->DllBase); ArmFriendsSnooze((BYTE*)d->DllBase); }
         if (NameIs(d->BaseDllName, L"chromehtml.dll")) { OnChromeHtml((BYTE*)d->DllBase); EnableAll(); }
         return;
     }
@@ -18044,7 +18258,7 @@ static VOID CALLBACK DllNotification(ULONG reason, const DLL_NOTIF_DATA* d, PVOI
 #if !SC_X64
     if (NameIs(d->BaseDllName, L"steamui.dll")) { OnSteamUI((BYTE*)d->DllBase); any = true; }
     if (g_isSteam && NameIs(d->BaseDllName, L"chromehtml.dll")) { OnChromeHtml((BYTE*)d->DllBase); any = true; }
-    if ((g_isSteam || g_isOverlay) && NameIs(d->BaseDllName, L"friendsui.dll")) { ArmFriendsInvisible((BYTE*)d->DllBase); ArmFriendsWebTips((BYTE*)d->DllBase); }
+    if ((g_isSteam || g_isOverlay) && NameIs(d->BaseDllName, L"friendsui.dll")) { ArmFriendsInvisible((BYTE*)d->DllBase); ArmFriendsWebTips((BYTE*)d->DllBase); ArmFriendsSnooze((BYTE*)d->DllBase); }
     if (g_isSteam && NameIs(d->BaseDllName, L"serverbrowser.dll")) ArmJoinLogServerBrowser((BYTE*)d->DllBase);
 #endif
     if (any) EnableAll();
@@ -18288,7 +18502,7 @@ static void Init() {
         SetupVguiFriendsInvisible();
         auto reg = (LdrRegisterDllNotification_t)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "LdrRegisterDllNotification");
         LONG st = reg ? reg(0, DllNotification, nullptr, &g_notifCookie) : -1;
-        if (BYTE* fu = FindModule(L"friendsui.dll")) { ArmFriendsInvisible(fu); ArmFriendsWebTips(fu); }
+        if (BYTE* fu = FindModule(L"friendsui.dll")) { ArmFriendsInvisible(fu); ArmFriendsWebTips(fu); ArmFriendsSnooze(fu); }
         if (BYTE* ch = FindModule(L"chromehtml.dll")) { OnChromeHtml(ch); EnableAll(); }
         Log("overlay: waiting for friendsui.dll / chromehtml.dll (notification %s)", st == 0 ? "ok" : "FAILED");
         return;
@@ -18317,7 +18531,8 @@ static void Init() {
     if (g_isSteam) SetupVguiFriendsInvisible();
     if (g_isSteam && !g_overlayInject && CefOverlayWanted()) g_overlayInject = true;
     if (g_isSteam && g_overlayInject) Log("overlay: sc_ext goes into GameOverlayUI.exe (%s)",
-        g_fuiInvisible && Cfg(L"overlay_friends_invisible", 1) ? (CefOverlayWanted() ? "Friends Invisible, CEF command numbers" : "Friends Invisible")
+        (g_fuiInvisible && Cfg(L"overlay_friends_invisible", 1)) || (g_fuiSnooze && Cfg(L"overlay_friends_snooze", 1))
+            ? (CefOverlayWanted() ? "Friends status menu, CEF command numbers" : "Friends status menu")
                                                               : "CEF command numbers");
 #endif
 
@@ -18337,7 +18552,7 @@ static void Init() {
     if (g_isSteam)
         if (BYTE* ch = FindModule(L"chromehtml.dll")) OnChromeHtml(ch);
     if (g_isSteam)
-        if (BYTE* fu = FindModule(L"friendsui.dll")) { ArmFriendsInvisible(fu); ArmFriendsWebTips(fu); }
+        if (BYTE* fu = FindModule(L"friendsui.dll")) { ArmFriendsInvisible(fu); ArmFriendsWebTips(fu); ArmFriendsSnooze(fu); }
 #endif
     if (!g_doneSteamclient || (g_isSteam && g_forcedCount && !g_doneTier0) || g_isSteam) {
         auto reg = (LdrRegisterDllNotification_t)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "LdrRegisterDllNotification");
