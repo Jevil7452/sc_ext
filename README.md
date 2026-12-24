@@ -116,6 +116,18 @@ My personal recommendations for some settings:
 
 `vgui_friends_snooze=1` - adds Snooze as a selectable status
 
+`workshop_keep_removed_items=1` - keeps removed/banned items from the Workshop on disk
+
+`html_eula_hide_store_header=1` - removes the Store's header from EULA dialogs
+
+`vgui_settings_hide_library=1` - removes the redundant CEF Library settings section
+
+`vgui_jumplist_options=1` - adds more customization options to the taskbar jumplist settings
+
+`vgui_profile_year_in_review=1` - add the Year in Review option to the profile menu
+
+`vgui_store_personal_calendar=1` - add the Personal Calendar option to the store menu
+
 # Theming
 
 Since this project restores the old VGui user interface, most VGui skins should work with this too.

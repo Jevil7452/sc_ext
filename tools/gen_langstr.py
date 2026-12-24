@@ -6,7 +6,7 @@ TOKENS=['LaunchOptionsDialog_Remember','LaunchOptionsDialog_Ask','LaunchOptionsD
         'Settings_SystemReport_Title','Settings_SystemReport_Desc','Settings_SystemReport_PleaseWait',
         'Settings_SystemReport_Uploading','Settings_SystemReport_Submit','Settings_SystemReport_Copy',
         'Settings_SystemReport_Close','Settings_SystemReport_SubmitOK_Desc','Settings_SystemReport_SubmitFail_Desc',
-        'GameAction_Stop','GameAction_Terminating']
+        'GameAction_Stop','GameAction_Terminating','Menu_YearInReview','Menu_PersonalCalendar']
 def table(path):
     s=open(path,encoding='utf-8').read()
     vals=dict(re.findall(r'([\w$]+)=`((?:[^`\\]|\\.)*)`',s))

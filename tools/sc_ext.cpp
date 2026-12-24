@@ -1264,7 +1264,54 @@ static const DWORD RVA_UI_HtmlOpenURL = 0x82ACB0, RVA_UI_PostActionSignal = 0x7C
 typedef void (__thiscall* HtmlOpenURL_t)(void*, const char*, const char*);
 static HtmlOpenURL_t g_htmlOpenUrlOrig;
 static BYTE* g_nbUiBase;
+// no_browser_external_links: pages that would open in Steam's browser open in the default web
+// browser instead. Every web view in SteamUI (the main window's Store / Community / profile
+// pages, the web pop-ups, links routed into Steam) is a vgui::HTML panel and loads its address
+// here (HTML::OpenURL 829CE0 jumps to this function). With the browser disabled the panel only
+// gets its "finished" signal and shows the native "browser disabled" page; before that, an
+// http(s) address is handed to the system's default browser the way steam://openurl_external/
+// does (vgui::system()->ShellExecute("open_external", url)). Web views also load pages by
+// themselves (at startup, background panels), so only a load that follows the user's own click
+// or key press in Steam goes out: a Steam window in the foreground, input in the last 1.5 s,
+// one address per input, not the same address twice within 5 s. POST requests (form data)
+// and Steam's internal pages (steamloopback.host) stay in Steam.
+static int _strnicmp_ascii_nb(const char* a, const char* b, int n) {
+    for (int i = 0; i < n; i++) {
+        char x = a[i], y = b[i];
+        if (x >= 'A' && x <= 'Z') x += 32;
+        if (y >= 'A' && y <= 'Z') y += 32;
+        if (x != y || !x) return x - y;
+    }
+    return 0;
+}
+static bool g_nbExternal;
+static const DWORD RVA_UI_SystemGetterNb = 0x7BAFE0;    // vgui::system() (RVA_UI_SystemGetter)
+static void NbStay(void* html);
+static void NbExternal(void* self, const char* url, const char* post) {
+    if (!g_nbExternal || !g_cfgVtbl || !url || (post && *post)) return;
+    bool web = !_strnicmp_ascii_nb(url, "http://", 7) || !_strnicmp_ascii_nb(url, "https://", 8);
+    if (!web) return;
+    const char* host = url + (url[4] == ':' ? 7 : 8);
+    if (!_strnicmp_ascii_nb(host, "steamloopback.host", 18)) return;
+    static DWORD lastInput, lastAt; static char lastUrl[512];
+    LASTINPUTINFO li = { sizeof(li) };
+    DWORD now = GetTickCount(), pid = 0;
+    HWND fg = GetForegroundWindow();
+    if (fg) GetWindowThreadProcessId(fg, &pid);
+    if (pid != GetCurrentProcessId() || !GetLastInputInfo(&li) || now - li.dwTime > 1500 || li.dwTime == lastInput) return;
+    if (now - lastAt < 5000 && !lstrcmpA(lastUrl, url)) return;
+    void* (*getSys)() = (void* (*)())(g_nbUiBase + RVA_UI_SystemGetterNb);
+    void* sys = getSys();
+    if (!sys) return;
+    lastInput = li.dwTime; lastAt = now; lstrcpynA(lastUrl, url, sizeof(lastUrl));
+    char shown[160]; lstrcpynA(shown, url, sizeof(shown));
+    for (char* q = shown; *q; q++) if (*q == '?' || *q == '#') { *q = 0; break; }
+    Log("no-browser: %s - opened in the default web browser", shown);
+    ((void (__thiscall*)(void*, const char*, const char*))(*(void***)sys)[0x0C / 4])(sys, "open_external", url);
+    NbStay(self);
+}
 static void __fastcall HtmlOpenURL_Hook(void* self, void*, const char* url, const char* post) {
+    NbExternal(self, url, post);
     g_htmlOpenUrlOrig(self, url, post);
     if (!g_cfgVtbl || !url || !*url) return;                 // browser not disabled (yet): the webhelper reports it
     void* kv = KvNew("OnURLChanged");
@@ -1276,6 +1323,46 @@ static void __fastcall HtmlOpenURL_Hook(void* self, void*, const char* url, cons
     static LONG n;
     if (InterlockedIncrement(&n) <= 3) Log("no-browser: %s - OnURLChanged sent for it (tab highlight)", url);
 }
+// ... and the main window stays where it was: when the address was for its web page (the
+// navigator's web control, navigator +24Ch - Store, Community, profile, links shown in the
+// main window), the page it was on before is shown again once the client has finished the
+// switch (a moment later, from the message loop). The navigator's page switches (GetPage)
+// are noted for that. Pop-up windows still open with the "browser disabled" page.
+static const DWORD RVA_UI_RootDlgNb = 0x2694E0, RVA_UI_NavGetPageNb = 0x4E82A0;
+static const int   kNbRootNav = 0x3B8, kNbNavWeb = 0x24C, kNbNavCurPage = 0x214;
+static BYTE* g_nbNav; static int g_nbPrevPage = -1; static DWORD g_nbPrevAt;   // the last page switch
+static int   g_nbPageAt = -1; static DWORD g_nbStayAt;                          // the page when the address went out
+static UINT_PTR g_nbTimer;
+static BYTE* NbNav() {
+    void* root = ((void* (*)())(g_nbUiBase + RVA_UI_RootDlgNb))();
+    return root ? *(BYTE**)((BYTE*)root + kNbRootNav) : nullptr;
+}
+static void NbPageSwitched(BYTE* nav, int before) {
+    if (!g_nbExternal || before < 0) return;
+    g_nbNav = nav; g_nbPrevPage = before; g_nbPrevAt = GetTickCount();
+}
+static void CALLBACK NbStayTimer(HWND, UINT, UINT_PTR id, DWORD) {
+    KillTimer(nullptr, id);
+    if (id == g_nbTimer) g_nbTimer = 0;
+    BYTE* nav = NbNav();
+    if (!nav) return;
+    int cur = *(int*)(nav + kNbNavCurPage), target = -1;
+    if (g_nbPageAt >= 0 && cur != g_nbPageAt) target = g_nbPageAt;                     // switched after the address went out
+    else if (nav == g_nbNav && g_nbPrevPage >= 0 && g_nbPrevPage != cur &&
+             g_nbStayAt - g_nbPrevAt < 2000) target = g_nbPrevPage;                    // switched just before it
+    g_nbPageAt = -1;
+    if (target < 0) return;
+    ((void* (__thiscall*)(void*, int))(g_nbUiBase + RVA_UI_NavGetPageNb))(nav, target);
+    Log("no-browser: the main window stays on its page (%d, not the web page %d)", target, cur);
+}
+static void NbStay(void* html) {
+    BYTE* nav = NbNav();
+    if (!nav || !html || *(void**)(nav + kNbNavWeb) != html) return;     // only the main window's web page
+    g_nbPageAt = *(int*)(nav + kNbNavCurPage);
+    g_nbStayAt = GetTickCount();
+    if (g_nbTimer) KillTimer(nullptr, g_nbTimer);
+    g_nbTimer = SetTimer(nullptr, 0, 10, NbStayTimer);
+}
 static void ArmNoBrowserTabs(BYTE* base) {
     static const BYTE want[] = { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x28, 0x53, 0x56, 0x57, 0x8B, 0xF9, 0xE8 };
     static const BYTE post[] = { 0x8B, 0xCF, 0xE8 };                  // mov ecx,edi; call PostActionSignal
@@ -1286,8 +1373,13 @@ static void ArmNoBrowserTabs(BYTE* base) {
         return;
     }
     g_nbUiBase = base;
-    if (Hook(f, (void*)HtmlOpenURL_Hook, (void**)&g_htmlOpenUrlOrig, "no-browser: HTML OpenURL"))
+    static const BYTE sysGet[] = { 0xA1 };                            // vgui::system(): mov eax,[g_pSystem]
+    g_nbExternal = Cfg(L"no_browser_external_links", 0) != 0 && base[RVA_UI_SystemGetterNb] == sysGet[0] &&
+                   *(DWORD*)(base + 0x82ACFF) == (DWORD)(uintptr_t)(base + 0xA0B554) && !lstrcmpA((const char*)(base + 0xA0B554), "OnFinishRequest");
+    if (Hook(f, (void*)HtmlOpenURL_Hook, (void**)&g_htmlOpenUrlOrig, "no-browser: HTML OpenURL")) {
         Log("no-browser: Store / Community / profile tabs highlight on the browser-disabled page (OnURLChanged)");
+        if (g_nbExternal) Log("no-browser: pages opened from Steam (after a click or key press in it) go to the default web browser");
+    }
 }
 
 static void ArmNoBrowserUI(BYTE* base) {
@@ -1301,6 +1393,125 @@ static void ArmNoBrowserUI(BYTE* base) {
         }
     HANDLE h = CreateThread(nullptr, 0, NoBrowserUIThread, base, 0, nullptr);
     if (h) CloseHandle(h); else Log("no-browser: CreateThread failed (%lu)", GetLastError());
+}
+
+// no_browser_external_links in the in-game overlay (GameOverlayUI.exe, gameoverlayui.dll -
+// its own statically linked copy of the VGui web code). With -no-browser sc_ext disables the
+// browser in steam.exe only and stops the webhelper; the overlay still believes its browser
+// works and opens empty web windows. With the option on, the overlay's web pages go to the
+// default web browser instead, under the same rules as in the main window (http/https only,
+// after a click or key press within 1.5 s, one address per input, not the same address twice
+// within 5 s) - and no overlay web window is opened for them:
+//  - a game's web page (ActivateGameOverlayToWebPage; gameoverlayui 87500, url + modal flag):
+//    the call is skipped, so the overlay does not come up either;
+//  - links opened inside the overlay (a link in a Friends chat, a community / profile link,
+//    steam://openurl/... and steam://url/...: CBasePanel::ShellExecuteHook 8B8D0 -> the web
+//    window factory 83450 at 8C42B / 8C63C / 8C6F6): the factory returns no window, which those
+//    three call sites already allow for.
+// Not touched: the overlay's store pages (ActivateGameOverlayToStore - the overlay is brought up
+// before the page opens), in-game purchase confirmations (MicroTxn), the overlay's Web Browser
+// button, and steam.exe's own windows (handled by the main-window code above).
+// The overlay knows -no-browser is on from the mutex steam.exe already publishes for games
+// (kNbGamesMutex), from no_browser=1 in sc_ext.ini, or from its own "browser disabled" state. Overlay option: overlay_no_browser_external_links (1).
+static const DWORD RVA_OV_WebPage = 0x87500, RVA_OV_WebDlg = 0x83450, RVA_OV_SurfaceGet = 0x17C080,
+                   RVA_OV_PostUrlChk = 0x1E2E79;
+static const DWORD kOvLinkRet[] = { 0x8C430, 0x8C641, 0x8C6FB };   // return addresses of the link call sites
+static BYTE* g_ovBase;
+static bool  g_ovNoBrowserKnown, g_ovNoBrowser;
+typedef void  (__thiscall* OvWebPage_t)(void*, const char*, int);
+typedef void* (__thiscall* OvWebDlg_t)(void*, const char*, const char*, const char*, int);
+static OvWebPage_t g_ovWebPageOrig;
+static OvWebDlg_t  g_ovWebDlgOrig;
+static bool OvBrowserOff() {
+    if (!g_ovNoBrowserKnown) {
+        g_ovNoBrowserKnown = true;
+        const char* why = nullptr;
+        if (Cfg(L"no_browser", 0)) why = "no_browser=1 in sc_ext.ini";
+        else if (HANDLE h = OpenMutexW(SYNCHRONIZE, FALSE, kNbGamesMutex)) { CloseHandle(h); why = "Steam runs with -no-browser"; }
+        g_ovNoBrowser = why != nullptr;
+        if (why) Log("overlay-links: the browser is off (%s)", why);
+    }
+    if (g_ovNoBrowser) return true;
+    // the overlay's own state: g_pSurface->GetBrowserConfig()->IsBrowserEnabled() (as HTML::PostURL asks it)
+    void* surf = ((void* (*)())(g_ovBase + RVA_OV_SurfaceGet))();
+    if (!surf) return false;
+    void* cfg = ((void* (__thiscall*)(void*))(*(void***)surf)[0x2CC / 4])(surf);
+    if (!cfg) return false;
+    return !((bool (__thiscall*)(void*))(*(void***)cfg)[0x14 / 4])(cfg);
+}
+static DWORD WINAPI OvOpenThread(LPVOID p) {
+    WCHAR* w = (WCHAR*)p;
+    typedef HRESULT (WINAPI* CoInit_t)(LPVOID, DWORD);
+    typedef void (WINAPI* CoUninit_t)();
+    typedef HINSTANCE (WINAPI* ShExec_t)(HWND, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, INT);
+    HMODULE ole = LoadLibraryW(L"ole32.dll"), sh = LoadLibraryW(L"shell32.dll");
+    CoInit_t coInit = ole ? (CoInit_t)GetProcAddress(ole, "CoInitializeEx") : nullptr;
+    CoUninit_t coUninit = ole ? (CoUninit_t)GetProcAddress(ole, "CoUninitialize") : nullptr;
+    ShExec_t exec = sh ? (ShExec_t)GetProcAddress(sh, "ShellExecuteW") : nullptr;
+    HRESULT hr = coInit ? coInit(nullptr, 0x2 | 0x4) : E_FAIL;    // apartment-threaded, no OLE1 DDE
+    INT_PTR r = exec ? (INT_PTR)exec(nullptr, L"open", w, nullptr, nullptr, SW_SHOWNORMAL) : 0;
+    if (r <= 32) Log("overlay-links: the default web browser could not be started (%d)", (int)r);
+    if (SUCCEEDED(hr) && coUninit) coUninit();
+    HeapFree(GetProcessHeap(), 0, w);
+    return 0;
+}
+static bool OvRedirect(const char* url, const char* what) {
+    if (!g_ovBase || !url) return false;
+    bool web = !_strnicmp_ascii_nb(url, "http://", 7) || !_strnicmp_ascii_nb(url, "https://", 8);
+    if (!web) return false;
+    const char* host = url + (url[4] == ':' ? 7 : 8);
+    if (!_strnicmp_ascii_nb(host, "steamloopback.host", 18)) return false;
+    static DWORD lastInput, lastAt; static char lastUrl[512];
+    LASTINPUTINFO li = { sizeof(li) };
+    DWORD now = GetTickCount();
+    // (no foreground check here: the game's window is in front while the overlay is up)
+    if (!GetLastInputInfo(&li) || now - li.dwTime > 1500 || li.dwTime == lastInput) return false;
+    if (now - lastAt < 5000 && !lstrcmpA(lastUrl, url)) return false;
+    if (!OvBrowserOff()) return false;
+    int n = MultiByteToWideChar(CP_UTF8, 0, url, -1, nullptr, 0);
+    if (n <= 0 || n > 8192) return false;
+    WCHAR* w = (WCHAR*)HeapAlloc(GetProcessHeap(), 0, n * sizeof(WCHAR));
+    if (!w) return false;
+    MultiByteToWideChar(CP_UTF8, 0, url, -1, w, n);
+    HANDLE t = CreateThread(nullptr, 0, OvOpenThread, w, 0, nullptr);
+    if (!t) { HeapFree(GetProcessHeap(), 0, w); return false; }
+    CloseHandle(t);
+    lastInput = li.dwTime; lastAt = now; lstrcpynA(lastUrl, url, sizeof(lastUrl));
+    char shown[160]; lstrcpynA(shown, url, sizeof(shown));
+    for (char* q = shown; *q; q++) if (*q == '?' || *q == '#') { *q = 0; break; }
+    Log("overlay-links: %s - %s, opened in the default web browser", shown, what);
+    return true;
+}
+static void __fastcall OvWebPage_Hook(void* self, void*, const char* url, int modal) {
+    if (OvRedirect(url, "a game's web page")) return;            // no overlay window, overlay not brought up
+    g_ovWebPageOrig(self, url, modal);
+}
+static void* __fastcall OvWebDlg_Hook(void* self, void*, const char* url, const char* hdr, const char* hdrVal, int flag) {
+    DWORD ret = (DWORD)(uintptr_t)__builtin_return_address(0) - (DWORD)(uintptr_t)g_ovBase;
+    for (DWORD r : kOvLinkRet)
+        if (ret == r) { if (OvRedirect(url, "a link in the overlay")) return nullptr; break; }
+    return g_ovWebDlgOrig(self, url, hdr, hdrVal, flag);
+}
+static void ArmOverlayLinks(BYTE* base) {
+    static LONG done;
+    if (!Cfg(L"no_browser_external_links", 0) || !Cfg(L"overlay_no_browser_external_links", 1)) return;
+    if (InterlockedExchange(&done, 1)) return;
+    static const BYTE page[] = { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x10, 0x83, 0x7D, 0x0C, 0x01, 0x56, 0x8B, 0xF1, 0x57 };
+    static const BYTE dlg[]  = { 0x55, 0x8B, 0xEC, 0x6A, 0xFF, 0x68 };
+    static const BYTE chk[]  = { 0x8B, 0xF9, 0xE8 };                    // mov edi,ecx; call surface getter
+    static const BYTE chk2[] = { 0x8B, 0xC8, 0x8B, 0x10, 0xFF, 0x92, 0xCC, 0x02, 0x00, 0x00 };
+    bool ok = !memcmp(base + RVA_OV_WebPage, page, sizeof(page)) && !memcmp(base + RVA_OV_WebDlg, dlg, sizeof(dlg)) &&
+              base[RVA_OV_SurfaceGet] == 0xA1 && base[RVA_OV_SurfaceGet + 5] == 0xC3 &&
+              !memcmp(base + RVA_OV_PostUrlChk, chk, sizeof(chk)) &&
+              base + RVA_OV_PostUrlChk + 7 + *(int*)(base + RVA_OV_PostUrlChk + 3) == base + RVA_OV_SurfaceGet &&
+              !memcmp(base + RVA_OV_PostUrlChk + 7, chk2, sizeof(chk2));
+    for (DWORD r : kOvLinkRet)
+        ok = ok && base[r - 5] == 0xE8 && base + r + *(int*)(base + r - 4) == base + RVA_OV_WebDlg;
+    if (!ok) { Log("overlay-links: gameoverlayui.dll differs (not the July 2023 build?) - overlay links stay in the overlay"); return; }
+    g_ovBase = base;
+    bool a = Hook(base + RVA_OV_WebPage, (void*)OvWebPage_Hook, (void**)&g_ovWebPageOrig, "overlay-links: game web page");
+    bool b = Hook(base + RVA_OV_WebDlg, (void*)OvWebDlg_Hook, (void**)&g_ovWebDlgOrig, "overlay-links: overlay web window");
+    if (a || b) Log("overlay-links: web pages from games and links in the overlay go to the default web browser (with the browser off)");
 }
 
 // --- -no-browser, part 2: stop the webhelper once Steam has started (x86) -------
@@ -10573,10 +10784,13 @@ static void LibSectionsShow(uint32_t appid);
 static void LibMarkTab(BYTE* nav);
 static void LibSyncUserConfig(bool force);
 static void LibSelectThink();
+static void LibFilterSync();
+static void LibFilterRegister(void* page);
 static void __fastcall LibPage_OnThink(void* self, void* edx) {
     ((void (__fastcall*)(void*, void*))g_libPageThinkOrig)(self, edx);
     if (self != LibPagePanel()) return;
     LibMarkTab(g_gl.nav);
+    LibFilterSync();
     LibSyncUserConfig(false);
     LibSelectThink();
     ArtFadeThink();
@@ -11119,6 +11333,7 @@ static void LibFilterTag(void* filter, char* out, int cap) {
 static bool g_dlFilterText;
 static bool g_dlTextShown;
 static void* g_navGetPageOrig;
+static void NbPageSwitched(BYTE* nav, int before);
 static void NavFilterButtonText(BYTE* nav, int page, int flags, const char* tag) {
     static WCHAR out[0x800];
     void* btn = *(void**)(nav + 0x27C);
@@ -11127,8 +11342,10 @@ static void NavFilterButtonText(BYTE* nav, int page, int flags, const char* tag)
     ((void (__cdecl*)(void*, void*, int, int, const char*, WCHAR*, int))(g_uiBase + 0x4E4B40))(nav, btn, page, flags, tag ? tag : "", out, sizeof(out));
 }
 static void* __fastcall NavGetPage_Hook(BYTE* nav, void* edx, int page) {
+    int before = nav ? *(int*)(nav + 0x214) : -1;
     void* r = ((void* (__fastcall*)(BYTE*, void*, int))g_navGetPageOrig)(nav, edx, page);
-    if (!nav || *(int*)(nav + 0x214) != page) return r;
+    if (nav && *(int*)(nav + 0x214) != before) NbPageSwitched(nav, before);   // (no_browser_external_links)
+    if (!nav || *(int*)(nav + 0x214) != page || !g_dlFilterText || !g_vguiDownloads) return r;
     if (page == kNavPageDownloads) {
         NavFilterButtonText(nav, kNavPageDownloads, 0, nullptr);
         if (!g_dlTextShown) {
@@ -11150,7 +11367,7 @@ static void* __fastcall NavGetPage_Hook(BYTE* nav, void* edx, int page) {
 }
 static void ArmDlFilterText(BYTE* base) {
     g_dlFilterText = Cfg(L"vgui_downloads_filter_text", 1) != 0;
-    if (!g_dlFilterText || !g_vguiDownloads) return;
+    if ((!g_dlFilterText || !g_vguiDownloads) && !g_nbExternal) return;    // (also: the page switches, for no_browser_external_links)
     static const BYTE gp[] = { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x3C, 0x53, 0x8B, 0x5D, 0x08, 0x56, 0x57, 0x8B, 0xF1 };
     static const BYTE cur[] = { 0x8B, 0x86, 0x14, 0x02, 0x00, 0x00 };                   // mov eax,[esi+214h] (current page)
     static const BYTE skip8[] = { 0x83, 0xFF, 0x08, 0x0F, 0x84 };                       // the apply routine: cmp edi,8; je
@@ -11251,6 +11468,7 @@ static bool LibEnsure(BYTE* nav) {
     char tag[256];
     LibFilterTag(filter, tag, sizeof(tag));   // keep a category restored from the user config
     ((void (__thiscall*)(void*, int, const char*))(g_uiBase + RVA_LIB_FilterSet))(filter, flags, tag[0] ? tag : nullptr);
+    LibFilterRegister(page);                                      // before the list is filled: keeps the filter's set current
     LibI_SetFilter(&g_gl, nullptr, 0, 1, nullptr);
     LibApplyUserConfig(list);
     LibHookSearch(nav);
@@ -11415,6 +11633,7 @@ static void __fastcall LibLv_OnThink(void* self, void* edx) {
     ((void (__fastcall*)(void*, void*))g_lvThinkOrig)(self, edx);
     if (self != LibLvPage()) return;
     LibMarkTab(g_gl.nav);
+    LibFilterSync();
     LibLvSyncUserConfig();
     IcFixThink();
 }
@@ -12644,6 +12863,64 @@ static void __fastcall Gv_AppChange(void* self, void*) {
     if (resort) GvResort();
     g_gv.syncNow = true;
 }
+// ---- the navigator's filter kept current ----
+// The games pages filter through the navigator's CAppFilter (nav+2C0h), which keeps the set of
+// apps that pass it (its +4Ch) and decides membership from that set alone (2023 4CB970). The
+// set is built when a filter is chosen and must be told about app changes afterwards (2023
+// 4CB990, for changes of kind 843h: licences, app info, ...): Small Mode's page does that for
+// its own filter, 2020's games pages did it for the navigator's - 2023's navigator does not.
+// So a library opened while Steam is still loading the apps kept the set of that moment: the
+// list stayed short (or empty) until another filter was chosen. Here the page subscribes to
+// the client's app changes (kinds 843h); each think hands the queued changes to the filter,
+// and if an app came into or went out of the set the lists are filled again (the grid looks at
+// the filter every second anyway).
+static const DWORD RVA_LIB_FilterAppsChanged = 0x4CB990;
+static void* g_libFilterReg;
+static bool  g_libFilterSyncOk;
+static void LibFilterRegister(void* page) {
+    static const BYTE k[13] = { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x0C, 0x8B, 0x45, 0x08, 0x56, 0x57, 0x33, 0xFF };
+    static const BYTE kTest[7] = { 0xF7, 0x44, 0xF8, 0x04, 0x43, 0x08, 0x00 };   // test [eax+edi*8+4],843h
+    if (g_libFilterReg || !page) return;
+    g_libFilterSyncOk = !memcmp(g_uiBase + RVA_LIB_FilterAppsChanged, k, 13) && !memcmp(g_uiBase + 0x4CB9B3, kTest, 7) &&
+                        Cfg(L"vgui_library_filter_sync", 1) != 0;
+    if (!g_libFilterSyncOk) { Log("vgui-library: filter app-change code differs (or vgui_library_filter_sync=0) - the filter's set is only built when a filter is chosen"); return; }
+    g_libFilterReg = ((void* (__thiscall*)(void*, void*, int))(g_uiBase + RVA_UI_AppNotifyRegister))(g_uiBase + RVA_UI_AppNotifier, page, 0x843);
+    Log("vgui-library: the navigator's filter follows the client's app changes (subscription %s)", P(g_libFilterReg).s);
+}
+static void LibFilterSync() {
+    if (!g_libFilterReg || !g_gl.nav) return;
+    BYTE vec[0x14] = {};
+    ((void (__thiscall*)(void*, int, int, int))(g_uiBase + RVA_UI_UtlVecInit))(vec, 8, 0, 0);
+    *(int*)(vec + 0x10) = 0;
+    if (((bool (__thiscall*)(void*, void*, void*))(g_uiBase + RVA_UI_AppNotifyPending))(g_uiBase + RVA_UI_AppNotifier, g_libFilterReg, vec)) {
+        uint32_t* e = *(uint32_t**)(vec + 4);
+        int n = *(int*)(vec + 0x10);
+        void* filter = g_gl.nav + kNavFilter;
+        auto passes = [&](uint32_t a) { return ((bool (__thiscall*)(void*, uint32_t))(g_uiBase + RVA_LIB_FilterPasses))(filter, a); };
+        BYTE* before = e && n > 0 ? (BYTE*)HeapAlloc(GetProcessHeap(), 0, n) : nullptr;
+        if (before) for (int i = 0; i < n; i++) before[i] = (e[i * 2 + 1] & 0x843) ? (passes(e[i * 2]) ? 1 : 0) : 2;
+        ((void (__thiscall*)(void*, void*))(g_uiBase + RVA_LIB_FilterAppsChanged))(filter, vec);
+        int in = 0, out = 0;
+        if (before) {
+            for (int i = 0; i < n; i++) {
+                if (before[i] == 2) continue;
+                bool now = passes(e[i * 2]);
+                if (now && !before[i]) in++;
+                if (!now && before[i]) out++;
+            }
+            HeapFree(GetProcessHeap(), 0, before);
+        }
+        if (in || out) {
+            void* lists[2] = { LibList(), LibLvList() };
+            for (void* l : lists) if (l) ((NoArg_t)(g_uiBase + RVA_LIB_ListPopulate))(l);
+            g_gv.syncNow = true;
+            static int logged;
+            if (logged++ < 20) Log("vgui-library: app changes - %d game(s) now pass the filter, %d no longer (lists filled again)", in, out);
+        }
+    }
+    *(int*)(vec + 0x10) = 0;
+    ((NoArg_t)(g_uiBase + RVA_UI_UtlVecPurge))(vec);
+}
 // WrapPanelItemVisibility(item, visible) - 2020 410640
 // the pictures of items off screen are kept (vgui_grid_cache_mb, not 2020: it dropped them and
 // loaded them again); past the budget the longest-hidden ones go
@@ -13183,6 +13460,7 @@ static void __fastcall Gv_OnThink(void* self, void* edx) {
     ((void (__fastcall*)(void*, void*))g_gvThinkOrig)(self, edx);
     if (self != GvPage()) return;
     LibMarkTab(g_gl.nav);
+    LibFilterSync();
     IcFixThink();
     GvZoomDiag();
     DWORD now = GetTickCount();
@@ -13461,9 +13739,55 @@ static void LibMarkTab(BYTE* nav) {
     void* lbl = *(void**)(nav + kNavLibraryLabel);
     if (lbl && *(void**)(nav + kNavSelButton) != lbl) *(void**)(nav + kNavSelButton) = lbl;
 }
+// games/details/<appid> for an app the current filter leaves out (a tool such as Steamworks Common
+// Redistributables, software, a video, a soundtrack, a hidden game - the Downloads page links to
+// them all): the navigator's filter is first switched to the first of the library's own filters
+// that shows it - Games (1), Software (40h), Tools (20h, sc_ext's), Videos (8000h), Music (800h),
+// Hidden (4000h) - as the filter menu would (SetFilterPanel), so the selector below finds its
+// row. The filter's own per-app test (0x4CB3C0, flags at +28h, search text at +40h) answers for
+// each, the filter's fields put back at once; a search in the box is cleared with the switch.
+static const DWORD RVA_LIB_FilterAppTest = 0x4CB3C0;
+static void LibFilterForApp(BYTE* nav, uint32_t a) {
+    BYTE* f = nav + kNavFilter;
+    if (((bool (__thiscall*)(void*, uint32_t))(g_uiBase + RVA_LIB_FilterPasses))(f, a)) return;
+    static const BYTE kTest[] = { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x08, 0x53, 0x56, 0x57, 0x8B, 0xF9, 0x8B, 0x47, 0x28 };
+    if (memcmp(g_uiBase + RVA_LIB_FilterAppTest, kTest, sizeof(kTest))) { Log("vgui-library: filter test code differs - filter left as it is for %u", a); return; }
+    void* app = SteamAppFor(a);
+    if (!app) { Log("vgui-library: %u - no app, filter left as it is", a); return; }
+    static const struct { int flags; const char* name; } cand[] = {
+        { 0x1, "Games" }, { 0x40, "Software" }, { 0x20, "Tools" }, { 0x8000, "Videos" }, { 0x800, "Music" }, { 0x4000, "Hidden" } };
+    int* fl = (int*)(f + 0x28); void** txt = (void**)(f + 0x40);
+    int oldF = *fl; void* oldT = *txt;
+    int pick = 0; const char* pickName = nullptr;
+    for (const auto& c : cand) {
+        if (c.flags == 0x20 && !g_libToolsOk) continue;
+        *fl = c.flags; *txt = nullptr;
+        bool ok = ((bool (__thiscall*)(void*, void*))(g_uiBase + RVA_LIB_FilterAppTest))(f, app);
+        *fl = oldF; *txt = oldT;
+        if (ok) { pick = c.flags; pickName = c.name; break; }
+    }
+    if (!pick) { Log("vgui-library: %u is in none of the library's filters - filter left as it is", a); return; }
+    void* kv = KvNew("SetFilterPanel");
+    if (!kv) return;
+    KvSetInt(kv, "page", kNavPageGames); KvSetInt(kv, "filter_flags", pick); KvSetStr(kv, "tag", "");
+    ((PtrArg_t)VSLOT(nav, VT_NavSetFilterPanel0))(nav, kv);
+    ((NoArg_t)UiF(F_KV_DeleteThis))(kv);
+    Log("vgui-library: %u is not in the current filter (%#x) - switched to %s (%#x)", a, (unsigned)oldF, pickName, (unsigned)pick);
+}
 static bool LibShow(BYTE* nav, const char* name) {
     if (!g_libArmed || !name) return false;
     const char* n = name[0] == '/' ? name + 1 : name;
+    // 2023's own address for a game's page, library/details/<appid> (the Downloads rows' picture
+    // and name, the client's other "go to the game" links): as 2020's games/details/<appid> -
+    // the Details view with that game selected (the CEF library's route would only show the page)
+    char tr[48];
+    if (lstrlenA(n) > 16 && CompareStringA(LOCALE_INVARIANT, NORM_IGNORECASE, n, 16, "library/details/", 16) == CSTR_EQUAL &&
+        n[16] >= '0' && n[16] <= '9' && lstrlenA(n) < 40) {
+        wsprintfA(tr, "games/details/%s", n + 16);
+        static int logged;
+        if (logged++ < 5) Log("vgui-library: %s -> %s", n, tr);
+        n = tr;
+    }
     if (!LibWants(n) || !LibEnsure(nav)) return false;
     int view = LibViewFor(n);
     if (view == 2 && !LibLvEnsure(nav)) view = 0;
@@ -13478,6 +13802,7 @@ static bool LibShow(BYTE* nav, const char* name) {
     }
     if (view) LibSwitchView(nav, view);
     ((void* (__thiscall*)(void*, int))(g_uiBase + RVA_UI_NavGetPage))(nav, kNavPageGames);
+    if (view == 3 && g_gv.selectApp) LibFilterForApp(nav, g_gv.selectApp);   // (as View > Hidden: the page, then its filter)
     LibMarkTab(nav);
     LibLvRepaintButtons();
     return true;
@@ -14260,6 +14585,7 @@ static bool  g_vguiSoundtracks;
 // the menu item asks for that instead.
 static bool  g_menuHidden, g_menuPlayers, g_menuHiddenOk;
 static bool  g_fuiSnooze;       // vgui_friends_snooze (ArmFriendsSnooze, ArmMenuSnooze, FriendsMenuUpd_Hook)
+static bool  g_jlStatuses;      // vgui_jumplist_options (ArmJumplistStatuses; steam://friends/status/ in ArmFriendsSnooze)
 static bool  g_uiSnoozeOk;      // the main window's Friends menu got Snooze (ArmMenuSnooze)
 static bool UiSetSnooze();
 static const DWORD RVA_UI_RootShowLibrary = 0x24D170, RVA_UI_NavSetFilterPanel = 0x4E87F0, RVA_UI_NavVtbl = 0xAC0CAC;
@@ -15511,6 +15837,7 @@ static void SetupVguiFriendsInvisible() {
     g_fuiHideWebTips = Cfg(L"vgui_friends_hide_web_popups", 0) != 0;
     g_fuiInvisible = Cfg(L"vgui_friends_invisible", 1) != 0;
     g_fuiSnooze = Cfg(L"vgui_friends_snooze", 0) != 0;
+    g_jlStatuses = g_isSteam && Cfg(L"vgui_jumplist_options", Cfg(L"vgui_jumplist_statuses", 0)) != 0;   // (old name from 2026.12.22.2)
     if (g_fuiInvisible) Log("vgui-friends-invisible: requested");
     if (g_fuiSnooze) Log("vgui-friends-snooze: requested");
     // the overlay's Friends window is the same friendsui.dll, in GameOverlayUI.exe
@@ -15687,18 +16014,24 @@ static void __cdecl FuiAddSnooze(BYTE* menu, int state) {
     if (!InterlockedExchange(&logged, 1)) Log("vgui-friends-snooze: Friends status menu - Snooze added after Away (current state %d)", state);
 }
 
+// the handler knows online/offline/busy/away/invisible; snooze (4), and play (6) / trade (5) -
+// which steam.menu's Play/Trade items and the taskbar list send but 2023 no longer handles -
+// go to SetPersonaState here
 static void __fastcall FuiUrl_Hook(BYTE* self, void* edx, const char* cmd, const char* arg) {
-    if (cmd && arg && !lstrcmpiA(cmd, "status") && !lstrcmpiA(arg, "snooze")) {
-        void* fr = *g_fuiSnzFriends;
-        Log("vgui-friends-snooze: steam://friends/status/snooze - SetPersonaState(4)%s", fr ? "" : " - no friends interface");
-        if (fr) ((void (__fastcall*)(void*, void*, int))VSLOT(fr, 0x10))(fr, nullptr, 4);
-        return;
+    if (cmd && arg && !lstrcmpiA(cmd, "status")) {
+        int st = !lstrcmpiA(arg, "snooze") ? 4 : !lstrcmpiA(arg, "play") ? 6 : !lstrcmpiA(arg, "trade") ? 5 : -1;
+        if (st >= 0) {
+            void* fr = *g_fuiSnzFriends;
+            Log("vgui-friends: steam://friends/status/%s - SetPersonaState(%d)%s", arg, st, fr ? "" : " - no friends interface");
+            if (fr) ((void (__fastcall*)(void*, void*, int))VSLOT(fr, 0x10))(fr, nullptr, st);
+            return;
+        }
     }
     g_fuiUrlOrig(self, edx, cmd, arg);
 }
 
 static void ArmFriendsSnooze(BYTE* base) {
-    if (!g_fuiSnooze || InterlockedExchange(&g_doneFuiSnooze, 1)) return;
+    if ((!g_fuiSnooze && !g_jlStatuses) || InterlockedExchange(&g_doneFuiSnooze, 1)) return;
     const DWORD fb = 0x10000000;                     // friendsui's preferred base (absolute operands)
     auto abs32 = [&](DWORD rva, DWORD prefRva) { return *(DWORD*)(base + rva) == (DWORD)(uintptr_t)(base + prefRva); };
     static const BYTE kBusyNew[12] = { 0x6A, 0x10, 0xE8, 0xF0, 0x32, 0x03, 0x00, 0x8B, 0xC8, 0x83, 0xC4, 0x04 };
@@ -15724,8 +16057,9 @@ static void ArmFriendsSnooze(BYTE* base) {
         g_fuiSnzFriends = (void**)(uintptr_t)*(DWORD*)(base + FUI_RVA_FriendsGetter + 1);
         void* tgt = base + FUI_RVA_UrlHandler;
         if (Hook(tgt, (void*)FuiUrl_Hook, (void**)&g_fuiUrlOrig, "vgui-friends-snooze: steam://friends/ handler") && MH_EnableHook(tgt) == MH_OK)
-            Log("vgui-friends-snooze: steam://friends/status/snooze handled");
-    } else Log("vgui-friends-snooze: steam://friends/ handler differs - steam://friends/status/snooze not added");
+            Log("vgui-friends: steam://friends/status/snooze, /play and /trade handled");
+    } else Log("vgui-friends: steam://friends/ handler differs - steam://friends/status/snooze, /play, /trade not added");
+    if (!g_fuiSnooze) return;                       // only the URLs (for vgui_jumplist_statuses)
     if (!menuOk) { Log("vgui-friends-snooze: status menu code differs - Friends window menu not patched"); return; }
     BYTE* cave = (BYTE*)VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
     if (!cave) { Log("vgui-friends-snooze: VirtualAlloc failed (%lu)", GetLastError()); return; }
@@ -15918,6 +16252,1183 @@ static void ArmMenuSnooze(BYTE* base) {
     if (!PatchBytes(base + RVA_UI_MenuLoadBuild, kBuild, jmp, 6, "vgui-friends-snooze: menu file loader")) return;
     FlushInstructionCache(GetCurrentProcess(), base + RVA_UI_MenuLoadBuild, 6);
     g_uiSnoozeOk = true;
+}
+
+// ---------------------------------------------------------------------------
+// vgui_jumplist_options (was vgui_jumplist_statuses): more statuses in the taskbar list (jump list) and in Settings >
+// Interface > "Set Taskbar Preferences" (CSetJumplistOptions, steam/cached/SetJumplistOptions.res).
+// 2023 offers Online, Away, Invisible and Offline there; older clients had Busy
+// ("ShowBusyStatus", the old 0x4 bit). Added: Snooze, Looking to Play, Looking to Trade, Busy,
+// in the Friends menu's order (Online, Away, Snooze, Play, Trade, Busy, Invisible, Offline).
+//  - layout: the build group's ApplySettings (0x870C60) gets the dialog's KeyValues (the
+//    file as read, cached by the client); the missing status check boxes are added to it,
+//    the controls below are moved down (and the "place" layout's y), the dialog grows, and a
+//    note on Windows' limit goes above the lower divider. Nothing is written to disk.
+//  - the dialog's fill (0x192E20) and OK (0x193AB0) handle the four new boxes; they use their
+//    own bits of the jumplist flags (0x100000 Snooze, 0x200000 Play, 0x400000 Trade,
+//    0x800000 Busy - outside the 0x3FFFF the client knows, so its own migration leaves them
+//    alone); the flags are saved as before ("JumplistSettings").
+//  - the list builder (0x309940): at the Invisible item (0x309A6A) the new items are added
+//    with the client's own item helper (0x309620; check mark on the current status), and the
+//    status separator's test (0x309AD4) also counts the new bits.
+// Windows shows only so many tasks (16 on Windows 7 and later, fewer on a short screen);
+// the client adds every chosen item, so the dialog says so.
+// ---------------------------------------------------------------------------
+static const DWORD RVA_UI_BgApplySettings = 0x870C60, RVA_UI_JlDlgFill = 0x192E20, RVA_UI_JlDlgOK = 0x193AB0,
+                   RVA_UI_JlAddItem = 0x309620, RVA_UI_JlAtInvisible = 0x309A6A, RVA_UI_JlAfterInvTest = 0x309A6F,
+                   RVA_UI_JlSepTest = 0x309AD4;
+struct JlStatus { const char* ctl; const char* token; DWORD bit; const char* url; int state; };
+static const JlStatus kJlNew[4] = {
+    { "ShowSnoozeStatus",         "#Friends_snooze",         0x100000, "steam://friends/status/snooze", 4 },
+    { "ShowLookingToPlayStatus",  "#Friends_lookingtoplay",  0x200000, "steam://friends/status/play",   6 },
+    { "ShowLookingToTradeStatus", "#Friends_lookingtotrade", 0x400000, "steam://friends/status/trade",  5 },
+    { "ShowBusyStatus",           "#Friends_busy",           0x800000, "steam://friends/status/busy",   2 },
+};
+static const DWORD kJlNewBits = 0xF00000;
+static const char* const kJlOrder[8] = { "ShowOnlineStatus", "ShowAwayStatus", "ShowSnoozeStatus", "ShowLookingToPlayStatus",
+                                         "ShowLookingToTradeStatus", "ShowBusyStatus", "ShowInvisibleStatus", "ShowAppearOfflineStatus" };
+static const char* const kJlOrderTok[8] = { "#Friends_online", "#Friends_away", "#Friends_snooze", "#Friends_lookingtoplay",
+                                            "#Friends_lookingtotrade", "#Friends_busy", "#Friends_invisible", "#Friends_offline" };
+static BYTE* g_jlBase;
+using BgApply_t = void (__fastcall*)(void*, void*, void*, int);
+static BgApply_t g_bgApplyOrig;
+using JlDlg_t = void (__fastcall*)(BYTE*, void*);
+static JlDlg_t g_jlFillOrig, g_jlOkOrig;
+
+static void* KvFind(void* kv, const char* name) {
+    return kv ? ((void* (__fastcall*)(void*, void*, const char*))UiF(F_KV_FindKey))(kv, nullptr, name) : nullptr;
+}
+static int KvInt(void* kv, const char* key, int def) {
+    void* k = KvFind(kv, key);
+    return k ? ((int (__cdecl*)(void*, int, void*))UiF(F_KV_GetIntValue))(k, def, nullptr) : def;
+}
+static bool KvIsTree(void* kv) { return kv && (*(DWORD*)((BYTE*)kv + 8) & 0x0F000000) == 0; }
+
+static const char* KvStr(void* kv, const char* key) {        // (GetString of the found key, cdecl - see RVA_UI_KvGetString)
+    void* k = KvFind(kv, key);
+    const char* v = k ? ((const char* (__cdecl*)(void*, const char*))(g_jlBase + RVA_UI_KvGetString))(k, "") : "";
+    return v ? v : "";
+}
+static int _strnicmp_ascii(const char* a, const char* b, int n) {
+    for (int i = 0; i < n; i++) {
+        char x = a[i], y = b[i];
+        if (x >= 'A' && x <= 'Z') x += 32;
+        if (y >= 'A' && y <= 'Z') y += 32;
+        if (x != y || !x) return x - y;
+    }
+    return 0;
+}
+static void KvLinkAfter(void* prev, void* kv) {
+    *(void**)((BYTE*)kv + 0xC) = *(void**)((BYTE*)prev + 0xC);
+    *(void**)((BYTE*)prev + 0xC) = kv;
+}
+static void* JlNewCtl(const char* name, const char* ctl, int x, int y, int w, int h, int tab, const char* text) {
+    void* kv = KvNew(name);
+    if (!kv) return nullptr;
+    KvSetStr(kv, "ControlName", ctl);
+    KvSetStr(kv, "fieldName", name);
+    KvSetInt(kv, "xpos", x);
+    KvSetInt(kv, "ypos", y);
+    KvSetInt(kv, "wide", w);
+    KvSetInt(kv, "tall", h);
+    KvSetInt(kv, "AutoResize", 0);
+    KvSetInt(kv, "PinCorner", 0);
+    KvSetInt(kv, "visible", 1);
+    KvSetInt(kv, "enabled", 1);
+    KvSetInt(kv, "tabPosition", tab);
+    KvSetInt(kv, "paintbackground", 1);
+    if (text) KvSetStr(kv, "labelText", text);
+    return kv;
+}
+// every control at or below y (not the dialog itself) moves down by d; also a "place" layout's y
+static void JlShiftFrom(void* root, void* dlg, int y0, int d, bool placeToo) {
+    for (void* c = KvIsTree(root) ? *(void**)root : nullptr; c; c = *(void**)((BYTE*)c + 0xC)) {
+        if (!KvIsTree(c) || c == dlg) continue;
+        if (KvFind(c, "ypos")) { int y = KvInt(c, "ypos", 0); if (y >= y0) KvSetInt(c, "ypos", y + d); }
+        if (placeToo)
+            for (void* p = *(void**)c; p; p = *(void**)((BYTE*)p + 0xC))
+                if (KvIsTree(p) && KvFind(p, "controls") && KvFind(p, "y")) {
+                    int y = KvInt(p, "y", 0);
+                    if (y >= y0) KvSetInt(p, "y", y + d);
+                }
+    }
+}
+static void* JlPlace(void* root) {
+    for (void* c = KvIsTree(root) ? *(void**)root : nullptr; c; c = *(void**)((BYTE*)c + 0xC))
+        if (KvIsTree(c))
+            for (void* p = *(void**)c; p; p = *(void**)((BYTE*)p + 0xC))
+                if (KvIsTree(p) && KvFind(p, "controls")) return p;
+    return nullptr;
+}
+// the lowest divider (a 2 px tall control) below y
+static void* JlLowerDivider(void* root, void* dlg, int below) {
+    void* lower = nullptr;
+    for (void* c = *(void**)root; c; c = *(void**)((BYTE*)c + 0xC)) {
+        if (!KvIsTree(c) || c == dlg || !KvFind(c, "ypos")) continue;
+        int y = KvInt(c, "ypos", 0);
+        if (KvInt(c, "tall", 0) == 2 && y > below && (!lower || y > KvInt(lower, "ypos", 0))) lower = c;
+    }
+    return lower;
+}
+static void JlEditLayout(void* root) {
+    void* dlg = KvFind(root, "SetJumpListOptions");
+    void* online = KvFind(root, "ShowOnlineStatus"), *away = KvFind(root, "ShowAwayStatus");
+    if (!dlg || !online || !away || KvFind(root, "ScExtJumplistNote")) return;
+    int grow = 0;
+    // 1. the status rows
+    void* status[8]; int had = 0, lastY = -100000;
+    for (int i = 0; i < 8; i++) {
+        status[i] = KvFind(root, kJlOrder[i]);
+        if (status[i]) { had++; int y = KvInt(status[i], "ypos", 0); if (y > lastY) lastY = y; }
+    }
+    int y0 = KvInt(online, "ypos", 55), step = KvInt(away, "ypos", y0 + 25) - y0;
+    if (step <= 0 || step > 60) step = 25;
+    int delta = (8 - had) * step;
+    JlShiftFrom(root, dlg, lastY + 1, delta, true);
+    grow += delta;
+    void* prev = away;
+    for (int i = 2; i < 6; i++) {
+        if (status[i]) { prev = status[i]; continue; }
+        void* kv = JlNewCtl(kJlOrder[i], "CheckButton", KvInt(away, "xpos", 30), 0, KvInt(away, "wide", 240),
+                            KvInt(away, "tall", 24), KvInt(away, "tabPosition", 2), kJlOrderTok[i]);
+        if (!kv) continue;
+        KvSetStr(kv, "textAlignment", "west");
+        KvSetInt(kv, "wrap", 0);
+        KvLinkAfter(prev, kv);
+        status[i] = prev = kv;
+    }
+    for (int i = 0; i < 8; i++) if (status[i]) KvSetInt(status[i], "ypos", y0 + i * step);
+    int belowStatus = y0 + 7 * step;
+    // 2. Console, between SteamVR and Exit Steam (the place layout's list, else by hand)
+    void* exitKv = KvFind(root, "ShowExit");
+    void* store = KvFind(root, "ShowStore");
+    void* lower = JlLowerDivider(root, dlg, belowStatus);
+    if (!KvFind(root, "ShowConsole") && store) {
+        void* place = JlPlace(root);
+        int rowH = place ? KvInt(place, "height", 28) : step;
+        void* con = JlNewCtl("ShowConsole", "CheckButton", KvInt(store, "xpos", 30), 0, KvInt(store, "wide", 240),
+                             KvInt(store, "tall", 24), KvInt(store, "tabPosition", 5), "#app_task_console");
+        if (con) {
+            KvSetStr(con, "textAlignment", "west");
+            KvSetInt(con, "wrap", 0);
+            const char* list = place ? KvStr(place, "controls") : "";
+            if (place && *list && lstrlenA(list) < 900) {
+                static char nl[1024];
+                const char* at = nullptr;
+                for (const char* q = list; *q; q++) if (!_strnicmp_ascii(q, "ShowExit", 8)) { at = q; break; }
+                if (at) { lstrcpynA(nl, list, (int)(at - list) + 1); lstrcatA(nl, "ShowConsole,"); lstrcatA(nl, at); }
+                else    { lstrcpyA(nl, list); lstrcatA(nl, ",ShowConsole"); }
+                KvSetStr(place, "controls", nl);
+                KvSetInt(con, "ypos", lower ? KvInt(lower, "ypos", 0) - rowH : 0);
+                if (lower) { JlShiftFrom(root, dlg, KvInt(lower, "ypos", 0), rowH, false); grow += rowH; }
+            } else {
+                int y = exitKv ? KvInt(exitKv, "ypos", 0) : (lower ? KvInt(lower, "ypos", 0) : 0);
+                JlShiftFrom(root, dlg, y, rowH, false);
+                KvSetInt(con, "ypos", y);
+                grow += rowH;
+            }
+            KvLinkAfter(exitKv ? exitKv : store, con);
+        }
+    }
+    // 3. recent games (check box + count) and the note on Windows' limits, above the lower divider
+    lower = JlLowerDivider(root, dlg, belowStatus);
+    const int rowH = 30, noteH = 54;
+    if (lower) {
+        int y = KvInt(lower, "ypos", 0);
+        int x = store ? KvInt(store, "xpos", 30) : 30, dw = KvInt(dlg, "wide", 300);
+        int lx = KvInt(KvFind(root, "Label2"), "xpos", x - 10);
+        JlShiftFrom(root, dlg, y, rowH + noteH + 8, false);
+        void* rc = JlNewCtl("ShowRecentGames", "CheckButton", x, y + 4, dw - x - 70, 24, 13, "#steam_library_filter_recentgames");
+        void* rn = JlNewCtl("RecentGamesCount", "TextEntry", dw - 20 - 44, y + 4, 44, 24, 13, nullptr);
+        void* note = JlNewCtl("ScExtJumplistNote", "Label", lx, y + rowH + 6, dw - 2 * lx, noteH, 0,
+            Loc("jumplist_limit_note", "Windows shows at most 16 tasks here (fewer on a short screen) and only as many "
+                                       "recent games as its recent items setting allows; the rest are left out."));
+        if (rc) { KvSetStr(rc, "textAlignment", "west"); KvSetInt(rc, "wrap", 0); KvLinkAfter(lower, rc); }
+        if (rn) { KvSetInt(rn, "NumericInputOnly", 1); KvSetInt(rn, "maxchars", 2); KvSetInt(rn, "editable", 1);
+                  KvSetInt(rn, "textHidden", 0); KvLinkAfter(lower, rn); }
+        if (note) { KvSetStr(note, "appearance", "LabelDull"); KvSetStr(note, "textAlignment", "north-west");
+                    KvSetInt(note, "wrap", 1); KvLinkAfter(lower, note); }
+        grow += rowH + noteH + 8;
+    } else if (void* note = KvNew("ScExtJumplistNote")) {      // keeps the "done" marker, hidden
+        KvSetStr(note, "ControlName", "Label");
+        KvSetInt(note, "visible", 0);
+        KvLinkAfter(away, note);
+    }
+    KvSetInt(dlg, "tall", KvInt(dlg, "tall", 580) + grow);
+    Log("vgui-jumplist: Set Taskbar Preferences - %d status rows (had %d), Console, recent games, dialog +%d px%s",
+        8, had, grow, lower ? ", note on Windows' limits added" : " - no lower divider, recent games and note left out");
+}
+static void __fastcall BgApply_Hook(void* bg, void* edx, void* kv, int a2) {
+    if (kv && KvFind(kv, "SetJumpListOptions") && KvFind(kv, "ShowOnlineStatus")) JlEditLayout(kv);
+    g_bgApplyOrig(bg, edx, kv, a2);
+}
+static DWORD* JlFlagsOf(BYTE* dlg) {
+    BYTE* owner = *(BYTE**)(dlg + 0x210);
+    return owner ? (DWORD*)(owner + 0x1B4) : nullptr;
+}
+// the other choices sc_ext keeps in the jumplist flags
+static const DWORD kJlHideConsole = 0x01000000, kJlHideRecent = 0x02000000, kJlRecentMask = 0x7C000000;
+static const int   kJlRecentShift = 26, kJlRecentDefault = 5, kJlRecentMax = 31;
+static const DWORD kJlManaged = 0x7FF00000;
+static int JlRecentCount(DWORD f) { int n = (int)((f & kJlRecentMask) >> kJlRecentShift); return n ? n : kJlRecentDefault; }
+using SetCtlInt_t = void (__fastcall*)(BYTE*, void*, const char*, int);
+using GetCtlInt_t = int (__fastcall*)(BYTE*, void*, const char*, int);
+static void __fastcall JlFill_Hook(BYTE* dlg, void* edx) {
+    g_jlFillOrig(dlg, edx);
+    DWORD* f = JlFlagsOf(dlg);
+    if (!f) return;
+    SetCtlInt_t set = (SetCtlInt_t)VSLOT(dlg, 0x224);
+    for (const JlStatus& s : kJlNew) set(dlg, nullptr, s.ctl, (*f & s.bit) ? 1 : 0);
+    set(dlg, nullptr, "ShowConsole", (*f & kJlHideConsole) ? 0 : 1);
+    set(dlg, nullptr, "ShowRecentGames", (*f & kJlHideRecent) ? 0 : 1);
+    char n[8]; wsprintfA(n, "%d", JlRecentCount(*f));
+    ((void (__fastcall*)(BYTE*, void*, const char*, const char*, bool))VSLOT(dlg, 0x220))(dlg, nullptr, "RecentGamesCount", n, false);
+}
+static void __fastcall JlOk_Hook(BYTE* dlg, void* edx) {
+    DWORD* f = JlFlagsOf(dlg);
+    DWORD before = f ? *f : 0, mine = 0;
+    GetCtlInt_t get = (GetCtlInt_t)VSLOT(dlg, 0x228);
+    for (const JlStatus& s : kJlNew)                        // (a box that is not there keeps its setting)
+        if (get(dlg, nullptr, s.ctl, (before & s.bit) ? 1 : 0)) mine |= s.bit;
+    if (!get(dlg, nullptr, "ShowConsole", (before & kJlHideConsole) ? 0 : 1)) mine |= kJlHideConsole;
+    if (!get(dlg, nullptr, "ShowRecentGames", (before & kJlHideRecent) ? 0 : 1)) mine |= kJlHideRecent;
+    char buf[16] = "";
+    ((void (__fastcall*)(BYTE*, void*, const char*, char*, int, const char*))VSLOT(dlg, 0x22C))(dlg, nullptr, "RecentGamesCount", buf, sizeof(buf), "");
+    int n = 0;
+    for (const char* q = buf; *q >= '0' && *q <= '9' && n < 1000; q++) n = n * 10 + (*q - '0');
+    if (!buf[0]) n = JlRecentCount(before);
+    if (n < 1) n = 1;
+    if (n > kJlRecentMax) n = kJlRecentMax;
+    if (n != kJlRecentDefault) mine |= (DWORD)n << kJlRecentShift;
+    BYTE* owner = *(BYTE**)(dlg + 0x210);
+    g_jlOkOrig(dlg, edx);                                  // stores the client's own bits (and closes the dialog)
+    if (!f) return;
+    DWORD now = (*f & ~kJlManaged) | mine;
+    *f = now;
+    if (now != before && owner) owner[0x1B8] = 1;          // saved by Settings' Apply as "JumplistSettings"
+}
+// at the Invisible item: the new ones (eax = flags is kept by the stub)
+extern "C" void __cdecl JlAddStatuses(BYTE* frame) __asm__("JlAddStatuses");
+extern "C" void __cdecl JlAddStatuses(BYTE* frame) {
+    BYTE* self = *(BYTE**)(frame - 0x1C);
+    void* coll = *(void**)(frame - 0x4);
+    DWORD flags = *(DWORD*)(frame - 0x8);
+    int cur = *(int*)(frame - 0xC);
+    char* checkIcon = (char*)(frame - 0x41C);
+    if (!(flags & kJlNewBits) || !coll) return;
+    static char names[4][128];
+    static LONG named;
+    if (!named) {
+        void* loc = ((Getter_t)UiF(F_LocalizeGetter))();
+        auto find = loc ? (const wchar_t* (__thiscall*)(void*, const char*))VSLOTN(loc, 0x8 / 4) : nullptr;
+        for (int i = 0; i < 4; i++) {
+            const wchar_t* w = find ? find(loc, kJlNew[i].token) : nullptr;
+            if (!w && find) w = find(loc, kJlNew[i].token + 1);
+            if (w) WideCharToMultiByte(CP_UTF8, 0, w, -1, names[i], sizeof(names[i]), nullptr, nullptr);
+            else   lstrcpynA(names[i], kJlNew[i].token + 1, sizeof(names[i]));
+        }
+        named = 1;
+    }
+    auto add = (void (__fastcall*)(BYTE*, void*, void*, const char*, const char*, const char*))(g_jlBase + RVA_UI_JlAddItem);
+    for (int i = 0; i < 4; i++)
+        if (flags & kJlNew[i].bit) add(self, nullptr, coll, names[i], kJlNew[i].url, cur == kJlNew[i].state ? checkIcon : nullptr);
+}
+extern "C" DWORD g_jlBackJmp __asm__("g_jlBackJmp");
+DWORD g_jlBackJmp;
+extern "C" __attribute__((naked)) void JlStatusStub() {
+    __asm__ volatile(
+        "pushal\n\t"
+        "pushl %ebp\n\t"
+        "calll JlAddStatuses\n\t"
+        "addl $4, %esp\n\t"
+        "popal\n\t"
+        "testl $0x20000, %eax\n\t"
+        "jmpl *g_jlBackJmp\n\t");
+}
+// Console (0x309DC2: mov eax,[esi+4A4h] - the item's name - after the client's own checks):
+// skipped when the box is off
+extern "C" DWORD g_jlConBack __asm__("g_jlConBack");
+extern "C" DWORD g_jlConSkip __asm__("g_jlConSkip");
+DWORD g_jlConBack, g_jlConSkip;
+extern "C" __attribute__((naked)) void JlConsoleStub() {
+    __asm__ volatile(
+        "testl $0x01000000, -8(%ebp)\n\t"
+        "jz 1f\n\t"
+        "jmpl *g_jlConSkip\n\t"
+        "1:\n\t"
+        "movl 0x4A4(%esi), %eax\n\t"
+        "jmpl *g_jlConBack\n\t");
+}
+// recent games: the category builder (0x309360) is left out when off; its count (the
+// @OSJumpListMRUSize convar, 5, read once into a static) is compared at 0x309570 - that
+// compare now reads g_jlRecentCount
+static const DWORD RVA_UI_JlRecent = 0x309360, RVA_UI_JlRecentCmp = 0x309570, RVA_UI_JlFlagsGet = 0x241910,
+                   RVA_UI_JlFlagsObj = 0xCF1CD0, RVA_UI_JlConsole = 0x309DC2, RVA_UI_JlConsoleSkip = 0x309DE1;
+extern "C" int g_jlRecentCount __asm__("g_jlRecentCount");
+int g_jlRecentCount = kJlRecentDefault;
+using JlRecent_t = bool (__fastcall*)(void*, void*, void*, void*, void*, void*, void*);
+static JlRecent_t g_jlRecentOrig;
+static DWORD JlFlagsNow() {
+    return ((DWORD (__fastcall*)(void*, void*))(g_jlBase + RVA_UI_JlFlagsGet))(g_jlBase + RVA_UI_JlFlagsObj, nullptr);
+}
+static bool __fastcall JlRecent_Hook(void* self, void* edx, void* mru, void* dest, void* removed, void* toRemove, void* title) {
+    DWORD f = JlFlagsNow();
+    if (f & kJlHideRecent) return true;                   // no "Recent" category
+    g_jlRecentCount = JlRecentCount(f);
+    return g_jlRecentOrig(self, edx, mru, dest, removed, toRemove, title);
+}
+// ---------------------------------------------------------------------------
+// Game icons in the list (jumplist_game_icons): the recent games list (0x30A480, main thread)
+// asks each game for its icon file (0x233C50): steam/games/<clienticon>.ico. That file is
+// only fetched by the client when it makes a desktop shortcut, so for many games it is not
+// there and Windows shows no icon (the library uses other pictures). The call is routed
+// through JlIcon: when the file is missing it is downloaded from the address the client
+// builds itself (<community CDN>images/apps/<appid>/<clienticon>.ico); a game without a
+// clienticon gets its library icon (common/icon, .jpg) converted to an .ico
+// (steam/games/sc_ext_<appid>.ico). When a download is done the list is rebuilt.
+// ---------------------------------------------------------------------------
+static const DWORD RVA_UI_AppIcoPath = 0x233C50, RVA_UI_JlIcoCall = 0x30A534, RVA_UI_GamesPath = 0x233170,
+                   RVA_UI_AppInfoStr = 0x279200, RVA_UI_AppsRoot = 0x28BD80, RVA_UI_UtlStrSet = 0x5A1B00;
+static bool g_jlIcons;
+extern "C" BYTE* g_jlWin7 __asm__("g_jlWin7");
+BYTE* g_jlWin7;
+struct JlIcoJob { uint32_t appid; char icoHash[72], iconHash[72]; WCHAR icoFile[MAX_PATH], ownFile[MAX_PATH], cacheJpg[MAX_PATH + 96]; };
+static const char* const kJlHosts[] = {                   // as the app icon fallback (kIcHosts): newer hosts first
+    "https://shared.fastly.steamstatic.com/community_assets/images/apps/",
+    "https://shared.akamai.steamstatic.com/community_assets/images/apps/",
+    "https://cdn.cloudflare.steamstatic.com/steamcommunity/public/images/apps/",
+    "https://cdn.akamai.steamstatic.com/steamcommunity/public/images/apps/",
+};
+static LONG g_jlIcoBusy;
+static uint32_t g_jlIcoTried[256]; static int g_jlIcoTriedN;
+static bool JlIcoTried(uint32_t appid) {
+    for (int i = 0; i < g_jlIcoTriedN; i++) if (g_jlIcoTried[i] == appid) return true;
+    if (g_jlIcoTriedN < 256) g_jlIcoTried[g_jlIcoTriedN++] = appid;
+    return false;
+}
+// a 32 bpp .ico from an image file (GDI+), at most 256x256
+static bool JlWriteIco(const WCHAR* src, const WCHAR* dst) {
+    if (!g_gp.ok) return false;
+    HANDLE h = CreateFileW(src, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD size = GetFileSize(h, nullptr), got = 0;
+    HGLOBAL mem = size && size < (8u << 20) ? GlobalAlloc(GMEM_MOVEABLE, size) : nullptr;
+    void* p = mem ? GlobalLock(mem) : nullptr;
+    bool rd = p && ReadFile(h, p, size, &got, nullptr) && got == size;
+    CloseHandle(h);
+    if (p) GlobalUnlock(mem);
+    if (!rd) { if (mem) GlobalFree(mem); return false; }
+    void* stream = nullptr;
+    if (g_gp.StreamOnHGlobal(mem, TRUE, &stream) != 0 || !stream) { GlobalFree(mem); return false; }
+    bool ok = false;
+    void* bmp = nullptr;
+    if (g_gp.FromStream(stream, &bmp) == 0 && bmp) {
+        UINT w = 0, ht = 0;
+        g_gp.GetW(bmp, &w); g_gp.GetH(bmp, &ht);
+        if (w && ht && w <= 256 && ht <= 256) {
+            GpRectI rc = { 0, 0, (INT)w, (INT)ht };
+            GpBitmapData bd = {};
+            if (g_gp.Lock(bmp, &rc, 1, 0x26200A /*32bppARGB*/, &bd) == 0 && bd.scan0) {
+                DWORD maskRow = ((w + 31) / 32) * 4, pix = w * ht * 4, bmpSize = 40 + pix + maskRow * ht;
+                BYTE* ico = (BYTE*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 6 + 16 + bmpSize);
+                if (ico) {
+                    *(WORD*)(ico + 2) = 1; *(WORD*)(ico + 4) = 1;                       // ICONDIR: icon, 1 image
+                    BYTE* e = ico + 6;
+                    e[0] = (BYTE)(w & 0xFF); e[1] = (BYTE)(ht & 0xFF);                   // 256 -> 0
+                    *(WORD*)(e + 4) = 1; *(WORD*)(e + 6) = 32;
+                    *(DWORD*)(e + 8) = bmpSize; *(DWORD*)(e + 12) = 6 + 16;
+                    BYTE* bi = ico + 22;
+                    *(DWORD*)bi = 40; *(LONG*)(bi + 4) = (LONG)w; *(LONG*)(bi + 8) = (LONG)ht * 2;
+                    *(WORD*)(bi + 12) = 1; *(WORD*)(bi + 14) = 32; *(DWORD*)(bi + 20) = pix;
+                    BYTE* px = bi + 40;
+                    for (UINT y = 0; y < ht; y++)                                       // bottom-up BGRA
+                        CopyMemory(px + (ht - 1 - y) * w * 4, (BYTE*)bd.scan0 + (INT)y * bd.stride, w * 4);
+                    HANDLE o = CreateFileW(dst, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                    if (o != INVALID_HANDLE_VALUE) {
+                        DWORD wr = 0;
+                        ok = WriteFile(o, ico, 6 + 16 + bmpSize, &wr, nullptr) && wr == 6 + 16 + bmpSize;
+                        CloseHandle(o);
+                        if (!ok) DeleteFileW(dst);
+                    }
+                    HeapFree(GetProcessHeap(), 0, ico);
+                }
+                g_gp.Unlock(bmp, &bd);
+            }
+        }
+        g_gp.Dispose(bmp);
+    }
+    ((ULONG (__stdcall*)(void*))(*(void***)stream)[2])(stream);
+    return ok;
+}
+static void DeleteUrlCacheEntryW_dyn(const WCHAR* url) {
+    static BOOL (WINAPI* del)(LPCWSTR);
+    static bool tried;
+    if (!tried) { tried = true; HMODULE w = LoadLibraryW(L"wininet.dll"); if (w) *(void**)&del = (void*)GetProcAddress(w, "DeleteUrlCacheEntryW"); }
+    if (del) del(url);
+}
+typedef HRESULT (WINAPI* UrlDl_t)(void*, LPCWSTR, LPCWSTR, DWORD, void*);
+static UrlDl_t JlUrlDl() {
+    static UrlDl_t dl;
+    if (!dl) { HMODULE u = LoadLibraryW(L"urlmon.dll"); if (u) dl = (UrlDl_t)GetProcAddress(u, "URLDownloadToFileW"); }
+    return dl;
+}
+static void JlMkDirFor(const WCHAR* file) {
+    WCHAR dir[MAX_PATH]; lstrcpynW(dir, file, MAX_PATH);
+    for (WCHAR* q = dir + lstrlenW(dir); q > dir; q--) if (*q == L'\\' || *q == L'/') { *q = 0; break; }
+    CreateDirectoryW(dir, nullptr);
+}
+// <host><appid>/<hash>.<ext> from the hosts in turn into tmp; the host's index, or -1 (last error in *hr)
+static int JlFetch(uint32_t appid, const char* hash, const char* ext, const WCHAR* tmp, HRESULT* hr) {
+    UrlDl_t dl = JlUrlDl();
+    *hr = E_FAIL;
+    if (!dl || !hash[0]) return -1;
+    for (int i = 0; i < (int)(sizeof(kJlHosts) / sizeof(kJlHosts[0])); i++) {
+        WCHAR url[512];
+        wsprintfW(url, L"%hs%u/%hs.%hs", kJlHosts[i], appid, hash, ext);
+        DeleteUrlCacheEntryW_dyn(url);
+        *hr = dl(nullptr, url, tmp, 0, nullptr);
+        if (SUCCEEDED(*hr)) return i;
+        DeleteFileW(tmp);
+    }
+    return -1;
+}
+static DWORD WINAPI JlIcoThread(LPVOID pv) {
+    JlIcoJob* j = (JlIcoJob*)pv;
+    bool ok = false;
+    HRESULT hr = S_OK;
+    const char* how = "";
+    WCHAR tmp[MAX_PATH + 104];
+    // 1. the clienticon .ico the client points at
+    if (j->icoHash[0] && j->icoFile[0]) {
+        JlMkDirFor(j->icoFile);
+        lstrcpyW(tmp, j->icoFile); lstrcatW(tmp, L".part");
+        int h = JlFetch(j->appid, j->icoHash, "ico", tmp, &hr);
+        if (h >= 0) { ok = MoveFileExW(tmp, j->icoFile, MOVEFILE_REPLACE_EXISTING) != 0; how = kJlHosts[h]; }
+    }
+    // 2. else the library icon (.jpg; the app icon fallback's copy if it has one) as our .ico
+    if (!ok && j->iconHash[0] && j->ownFile[0]) {
+        JlMkDirFor(j->ownFile);
+        if (j->cacheJpg[0] && GetFileAttributesW(j->cacheJpg) != INVALID_FILE_ATTRIBUTES) {
+            ok = JlWriteIco(j->cacheJpg, j->ownFile); how = "library icon from appcache\\sc_ext_icons";
+        } else {
+            lstrcpyW(tmp, j->ownFile); lstrcatW(tmp, L".jpg.part");
+            int h = JlFetch(j->appid, j->iconHash, "jpg", tmp, &hr);
+            if (h >= 0) { ok = JlWriteIco(tmp, j->ownFile); DeleteFileW(tmp); how = "library icon"; }
+        }
+    }
+    if (ok) Log("jumplist-icons: app %u - icon fetched (%s)", j->appid, how);
+    else    Log("jumplist-icons: app %u - no icon found (clienticon %s, library icon %s, last answer 0x%08X)", j->appid,
+                j->icoHash[0] ? j->icoHash : "none", j->iconHash[0] ? j->iconHash : "none", (unsigned)hr);
+    if (ok && g_jlWin7) g_jlWin7[0x4E0] = 1;              // the list is rebuilt on the next frame
+    HeapFree(GetProcessHeap(), 0, j);
+    InterlockedDecrement(&g_jlIcoBusy);
+    return 0;
+}
+static void JlIcoQueue(JlIcoJob* j) {
+    if (g_jlIcoBusy > 8) { HeapFree(GetProcessHeap(), 0, j); return; }
+    GpLoad();                                              // (main thread)
+    InterlockedIncrement(&g_jlIcoBusy);
+    HANDLE t = CreateThread(nullptr, 0, JlIcoThread, j, 0, nullptr);
+    if (t) CloseHandle(t); else { InterlockedDecrement(&g_jlIcoBusy); HeapFree(GetProcessHeap(), 0, j); }
+}
+static bool JlFileThere(const char* utf8) {
+    WCHAR w[MAX_PATH];
+    if (!utf8 || !*utf8 || !MultiByteToWideChar(CP_UTF8, 0, utf8, -1, w, MAX_PATH)) return false;
+    return GetFileAttributesW(w) != INVALID_FILE_ATTRIBUTES;
+}
+// the client's steam/games path builder: ctx { CUtlString* path, CUtlString** url }
+struct JlUtlStr { char* p; DWORD pad[3]; };
+static void JlGamesPath(uint32_t appid, const char* name, const char* ext, JlUtlStr* path, JlUtlStr* url) {
+    JlUtlStr* urlp = url;
+    void* ctx[2] = { path, &urlp };
+    ((void (__fastcall*)(void*, void*, uint32_t, const char*, const char*))(g_jlBase + RVA_UI_GamesPath))(ctx, nullptr, appid, name, ext);
+}
+extern "C" bool __fastcall JlIcon(BYTE* app, void* edx, JlUtlStr* out, void* url) __asm__("JlIcon");
+extern "C" bool __fastcall JlIcon(BYTE* app, void* edx, JlUtlStr* out, void* url) {
+    auto orig = (bool (__fastcall*)(BYTE*, void*, JlUtlStr*, void*))(g_jlBase + RVA_UI_AppIcoPath);
+    bool r = orig(app, edx, out, url);
+    if (!g_jlIcons || !app || !out) return r;
+    int id = ((int (__fastcall*)(BYTE*, void*))VSLOT(app, 0))(app, nullptr);
+    if (id <= 0) return r;                                 // (shortcuts: their exe's icon)
+    uint32_t appid = (uint32_t)id;
+    if (r && JlFileThere(out->p)) return r;
+    // ours, from an earlier run
+    JlUtlStr own = {}, ownUrl = {};
+    char nm[32]; wsprintfA(nm, "sc_ext_%u", appid);
+    JlGamesPath(appid, nm, "ico", &own, nullptr);
+    if (JlFileThere(own.p)) {
+        ((void (__fastcall*)(JlUtlStr*, void*, const char*))(g_jlBase + RVA_UI_UtlStrSet))(out, nullptr, own.p);
+        return true;
+    }
+    if (JlIcoTried(appid)) return r;
+    JlIcoJob* j = (JlIcoJob*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(JlIcoJob));
+    if (!j) return r;
+    j->appid = appid;
+    if (r && out->p && *out->p) {                          // a clienticon that is not on disk
+        const char* fn = out->p;
+        for (const char* q = out->p; *q; q++) if (*q == '\\' || *q == '/') fn = q + 1;
+        lstrcpynA(j->icoHash, fn, sizeof(j->icoHash));
+        for (char* q = j->icoHash + lstrlenA(j->icoHash); q > j->icoHash; q--) if (*q == '.') { *q = 0; break; }
+        MultiByteToWideChar(CP_UTF8, 0, out->p, -1, j->icoFile, MAX_PATH);
+    }
+    const char* ih = *(const char**)(app + kAppIconHash);  // the library icon (common/icon)
+    if (ih && *ih && lstrlenA(ih) < 70) {
+        lstrcpyA(j->iconHash, ih);
+        if (own.p) MultiByteToWideChar(CP_UTF8, 0, own.p, -1, j->ownFile, MAX_PATH);
+        if (!IcCachePath(ih, j->cacheJpg, false)) j->cacheJpg[0] = 0;
+    }
+    if (!j->icoHash[0] && !j->iconHash[0]) {
+        Log("jumplist-icons: app %u has neither a clienticon nor a library icon", appid);
+        HeapFree(GetProcessHeap(), 0, j);
+        return r;
+    }
+    JlIcoQueue(j);
+    (void)ownUrl;
+    return r;
+}
+extern "C" __attribute__((naked)) void JlIconStub() {
+    __asm__ volatile(
+        "movl -0xC(%ebp), %eax\n\t"                       // the list's owner (kept at [ebp-0Ch] by 0x30A480)
+        "movl %eax, g_jlWin7\n\t"
+        "jmp JlIcon\n\t");
+}
+
+static void ArmJumplistPlace(BYTE* v);
+static void ArmJumplistStatuses(BYTE* base) {
+    if (!g_jlStatuses) return;
+    const DWORD pb = 0x3A000000;
+    auto abs32 = [&](DWORD rva, DWORD prefVa) { return *(DWORD*)(base + rva) == (DWORD)(uintptr_t)(base + (prefVa - pb)); };
+    static const BYTE kApply[12] = { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x14, 0x53, 0x56, 0x8B, 0xD9, 0x8B, 0x4D };
+    static const BYTE kFill[10]  = { 0x56, 0x8B, 0xF1, 0x57, 0x8B, 0x86, 0x10, 0x02, 0x00, 0x00 };
+    static const BYTE kOk[8]     = { 0x56, 0x57, 0x8B, 0xF9, 0x33, 0xF6, 0x56, 0x68 };
+    static const BYTE kAdd[10]   = { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x28, 0x53, 0x56, 0x8B, 0xD9 };
+    static const BYTE kAtInv[7]  = { 0xA9, 0x00, 0x00, 0x02, 0x00, 0x74, 0x30 };
+    static const BYTE kSep[7]    = { 0xA9, 0x0F, 0x00, 0x02, 0x00, 0x74, 0x13 };
+    bool ok = !memcmp(base + RVA_UI_BgApplySettings, kApply, 12) && !memcmp(base + RVA_UI_JlDlgFill, kFill, 10) &&
+              !memcmp(base + RVA_UI_JlDlgOK, kOk, 8) && abs32(RVA_UI_JlDlgOK + 8, 0x3AA09A3C) &&      // push "ShowOnlineStatus"
+              !lstrcmpA((const char*)(base + 0xA09A3C), "ShowOnlineStatus") &&
+              !memcmp(base + RVA_UI_JlAddItem, kAdd, 10) && !memcmp(base + RVA_UI_JlAtInvisible, kAtInv, 7) &&
+              !memcmp(base + RVA_UI_JlSepTest, kSep, 7) &&
+              base[0x309A8E] == 0x68 && abs32(0x309A8F, 0x3AA27CEC) &&                                  // push "steam://friends/status/invisible"
+              base[0x309951] == 0x89 && base[0x309952] == 0x75 && base[0x309953] == 0xE4 &&             // mov [ebp-1Ch],esi
+              base[0x309A9E] == 0x8B && base[0x309A9F] == 0x45 && base[0x309AA0] == 0xF8;               // mov eax,[ebp-8]
+    if (!ok) { Log("vgui-jumplist: SteamUI code differs - not patched"); return; }
+    if (!CheckUiTable(base)) { Log("vgui-jumplist: SteamUI helper table differs - not patched"); return; }
+    g_jlBase = base;
+    if (!Hook(base + RVA_UI_BgApplySettings, (void*)BgApply_Hook, (void**)&g_bgApplyOrig, "vgui-jumplist: layout") ||
+        !Hook(base + RVA_UI_JlDlgFill, (void*)JlFill_Hook, (void**)&g_jlFillOrig, "vgui-jumplist: dialog fill") ||
+        !Hook(base + RVA_UI_JlDlgOK, (void*)JlOk_Hook, (void**)&g_jlOkOrig, "vgui-jumplist: dialog OK")) return;
+    MH_EnableHook(base + RVA_UI_BgApplySettings);
+    MH_EnableHook(base + RVA_UI_JlDlgFill);
+    MH_EnableHook(base + RVA_UI_JlDlgOK);
+    g_jlBackJmp = (DWORD)(uintptr_t)(base + RVA_UI_JlAfterInvTest);
+    BYTE jmp[5]; jmp[0] = 0xE9; *(int32_t*)(jmp + 1) = (int32_t)((BYTE*)&JlStatusStub - (base + RVA_UI_JlAtInvisible + 5));
+    if (!PatchBytes(base + RVA_UI_JlAtInvisible, kAtInv, jmp, 5, "vgui-jumplist: list builder")) return;
+    BYTE sep[5] = { 0xA9, 0x0F, 0x00, 0xF2, 0x00 };     // test eax,0F2000Fh: the separator counts the new bits too
+    PatchBytes(base + RVA_UI_JlSepTest, kSep, sep, 5, "vgui-jumplist: separator");
+    FlushInstructionCache(GetCurrentProcess(), base + RVA_UI_JlAtInvisible, RVA_UI_JlSepTest + 5 - RVA_UI_JlAtInvisible);
+    Log("vgui-jumplist: ON - Snooze, Looking to Play, Looking to Trade and Busy can be chosen for the taskbar list");
+    if (HMODULE v2 = GetModuleHandleW(L"vgui2_s.dll")) ArmJumplistPlace((BYTE*)v2);
+    else Log("vgui-jumplist: vgui2_s.dll not loaded yet - its place layout is patched when it loads");
+    // Console optional
+    static const BYTE kCon[8] = { 0x8B, 0x86, 0xA4, 0x04, 0x00, 0x00, 0x8B, 0xCF };
+    if (!memcmp(base + RVA_UI_JlConsole, kCon, 8) && base[0x309DCE] == 0x68 && abs32(0x309DCF, 0x3AA27FB4)) {   // push "steam://open/console"
+        g_jlConBack = (DWORD)(uintptr_t)(base + RVA_UI_JlConsole + 6);
+        g_jlConSkip = (DWORD)(uintptr_t)(base + RVA_UI_JlConsoleSkip);
+        BYTE j[6]; j[0] = 0xE9; *(int32_t*)(j + 1) = (int32_t)((BYTE*)&JlConsoleStub - (base + RVA_UI_JlConsole + 5)); j[5] = 0x90;
+        if (PatchBytes(base + RVA_UI_JlConsole, kCon, j, 6, "vgui-jumplist: Console")) {
+            FlushInstructionCache(GetCurrentProcess(), base + RVA_UI_JlConsole, 6);
+            Log("vgui-jumplist: Console can be left out of the taskbar list");
+        }
+    } else Log("vgui-jumplist: Console item code differs - left as it is");
+    // recent games: on/off and count
+    static const BYTE kRec[9] = { 0x55, 0x8B, 0xEC, 0x81, 0xEC, 0x28, 0x01, 0x00, 0x00 };
+    static const BYTE kFl[9]  = { 0x55, 0x8B, 0xEC, 0x81, 0xEC, 0x64, 0x01, 0x00, 0x00 };
+    if (!memcmp(base + RVA_UI_JlRecent, kRec, 9) && !memcmp(base + RVA_UI_JlFlagsGet, kFl, 9) &&
+        base[RVA_UI_JlRecentCmp] == 0x3B && base[RVA_UI_JlRecentCmp + 1] == 0x05 && abs32(RVA_UI_JlRecentCmp + 2, 0x3ACF6C04)) {
+        BYTE cmp[6] = { 0x3B, 0x05 }; *(DWORD*)(cmp + 2) = (DWORD)(uintptr_t)&g_jlRecentCount;
+        BYTE old6[6]; CopyMemory(old6, base + RVA_UI_JlRecentCmp, 6);
+        if (Hook(base + RVA_UI_JlRecent, (void*)JlRecent_Hook, (void**)&g_jlRecentOrig, "vgui-jumplist: recent games") &&
+            MH_EnableHook(base + RVA_UI_JlRecent) == MH_OK &&
+            PatchBytes(base + RVA_UI_JlRecentCmp, old6, cmp, 6, "vgui-jumplist: recent games count")) {
+            FlushInstructionCache(GetCurrentProcess(), base + RVA_UI_JlRecentCmp, 6);
+            Log("vgui-jumplist: recent games can be turned off, count settable (1-%d)", kJlRecentMax);
+        }
+    } else Log("vgui-jumplist: recent games code differs - left as it is");
+}
+
+// The destinations are stacked by the file's own  layout { place { controls=... y=195 } }
+// block, which is read by vgui2_s.dll from its own copy of the file (0xFC60, this+0xA8 = the
+// file's name, [this] = its KeyValues), not by SteamUI's build group. There, before the
+// place layout is parsed: y moves down with the status rows, and ShowConsole goes into the
+// list before ShowExit. vgui2_s's own KeyValues functions (same code as SteamUI's).
+static const DWORD RVA_V2_LayoutParse = 0xFC60, RVA_V2_KvFindKey = 0x5F780, RVA_V2_KvGetString = 0x5FD50,
+                   RVA_V2_KvGetInt = 0x5FB90, RVA_V2_KvSetString = 0x600F0, RVA_V2_KvSetInt = 0x60090;
+static BYTE* g_v2Base;
+using V2Parse_t = void (__fastcall*)(BYTE*, void*);
+static V2Parse_t g_v2ParseOrig;
+static void* V2Find(void* kv, const char* n) {
+    return kv ? ((void* (__fastcall*)(void*, void*, const char*, bool, void*))(g_v2Base + RVA_V2_KvFindKey))(kv, nullptr, n, false, nullptr) : nullptr;
+}
+static int V2Int(void* kv, const char* n, int def) {
+    void* k = V2Find(kv, n);
+    return k ? ((int (__cdecl*)(void*, int, void*))(g_v2Base + RVA_V2_KvGetInt))(k, def, nullptr) : def;
+}
+static void __fastcall V2Parse_Hook(BYTE* self, void* edx) {
+    void* kv = *(void**)self;
+    const char* file = *(const char**)(self + 0xA8);
+    bool ours = false;
+    if (kv && file) for (const char* q = file; *q; q++) if (!_strnicmp_ascii(q, "SetJumplistOptions", 18)) { ours = true; break; }
+    if (ours) {
+        void* place = V2Find(V2Find(kv, "layout"), "place");
+        void* ck = V2Find(place, "controls");
+        const char* list = ck ? ((const char* (__cdecl*)(void*, const char*))(g_v2Base + RVA_V2_KvGetString))(ck, "") : "";
+        bool hasStore = false, hasCon = false;
+        for (const char* q = list; *q; q++) {
+            if (!_strnicmp_ascii(q, "ShowStore", 9)) hasStore = true;
+            if (!_strnicmp_ascii(q, "ShowConsole", 11)) hasCon = true;
+        }
+        if (place && hasStore && !hasCon && lstrlenA(list) < 900) {
+            // the status rows that the file has, as JlEditLayout counts them
+            int had = 0;
+            for (int i = 0; i < 8; i++) if (V2Find(kv, kJlOrder[i])) had++;
+            int y0 = V2Int(V2Find(kv, "ShowOnlineStatus"), "ypos", 55), step = V2Int(V2Find(kv, "ShowAwayStatus"), "ypos", y0 + 25) - y0;
+            if (step <= 0 || step > 60) step = 25;
+            int y = V2Int(place, "y", 195);
+            ((void (__cdecl*)(void*, int))(g_v2Base + RVA_V2_KvSetInt))(V2Find(place, "y"), y + (8 - had) * step);
+            static char nl[1024];
+            const char* at = nullptr;
+            for (const char* q = list; *q; q++) if (!_strnicmp_ascii(q, "ShowExit", 8)) { at = q; break; }
+            if (at) { lstrcpynA(nl, list, (int)(at - list) + 1); lstrcatA(nl, "ShowConsole,"); lstrcatA(nl, at); }
+            else    { lstrcpyA(nl, list); lstrcatA(nl, ",ShowConsole"); }
+            ((void (__cdecl*)(void*, const char*))(g_v2Base + RVA_V2_KvSetString))(ck, nl);
+            Log("vgui-jumplist: Set Taskbar Preferences place layout - y %d -> %d, Console before Exit Steam", y, y + (8 - had) * step);
+        }
+    }
+    g_v2ParseOrig(self, edx);
+}
+// (from ArmJumplistStatuses when vgui2_s.dll is already there, else when it loads)
+static LONG g_v2Armed;
+static void ArmJumplistPlace(BYTE* b) {
+    if (!b || !g_jlStatuses || InterlockedExchange(&g_v2Armed, 1)) return;
+    static const BYTE kParse[12] = { 0x55, 0x8B, 0xEC, 0x81, 0xEC, 0x14, 0x01, 0x00, 0x00, 0x53, 0x56, 0x57 };
+    static const BYTE kFind[12]  = { 0x55, 0x8B, 0xEC, 0x8B, 0x45, 0x08, 0x81, 0xEC, 0x0C, 0x04, 0x00, 0x00 };
+    static const BYTE kGetS[9]   = { 0x55, 0x8B, 0xEC, 0x81, 0xEC, 0x40, 0x02, 0x00, 0x00 };
+    static const BYTE kGetI[12]  = { 0x55, 0x8B, 0xEC, 0x51, 0x8B, 0x45, 0x10, 0x85, 0xC0, 0x8B, 0x4D, 0x08 };
+    static const BYTE kSetS[12]  = { 0x55, 0x8B, 0xEC, 0x56, 0x8B, 0x75, 0x08, 0x85, 0xF6, 0x74, 0x73, 0x57 };
+    static const BYTE kSetI[11]  = { 0x55, 0x8B, 0xEC, 0x56, 0x8B, 0x75, 0x08, 0x85, 0xF6, 0x74, 0x1C };
+    bool ok = !memcmp(b + RVA_V2_LayoutParse, kParse, 12) && !memcmp(b + RVA_V2_KvFindKey, kFind, 12) &&
+              !memcmp(b + RVA_V2_KvGetString, kGetS, 9) && !memcmp(b + RVA_V2_KvGetInt, kGetI, 12) &&
+              !memcmp(b + RVA_V2_KvSetString, kSetS, 12) && !memcmp(b + RVA_V2_KvSetInt, kSetI, 11) &&
+              b[0xFC9D] == 0xC7 && b[0xFC9E] == 0x00 && *(DWORD*)(b + 0xFC9F) == (DWORD)(uintptr_t)(b + 0x9224C) &&
+              !lstrcmpA((const char*)(b + 0x9224C), "layout") && !lstrcmpA((const char*)(b + 0x9225C), "place") &&
+              b[0xF866] == 0x8D && b[0xF867] == 0x8F && *(DWORD*)(b + 0xF868) == 0xA8;
+    if (!ok) { Log("vgui-jumplist: vgui2_s.dll differs - the dialog's place layout is left as it is"); return; }
+    g_v2Base = b;
+    if (Hook(b + RVA_V2_LayoutParse, (void*)V2Parse_Hook, (void**)&g_v2ParseOrig, "vgui-jumplist: place layout") &&
+        MH_EnableHook(b + RVA_V2_LayoutParse) == MH_OK)
+        Log("vgui-jumplist: the dialog's place layout follows (vgui2_s)");
+}
+
+// game icons in the taskbar list's recent games (jumplist_game_icons)
+static void ArmJumplistIcons(BYTE* base) {
+    g_jlIcons = g_isSteam && Cfg(L"jumplist_game_icons", 1) != 0;
+    if (!g_jlIcons) return;
+    static const BYTE kIco[10] = { 0x55, 0x8B, 0xEC, 0x81, 0xEC, 0x10, 0x01, 0x00, 0x00, 0x57 };
+    static const BYTE kGp[9]   = { 0x55, 0x8B, 0xEC, 0x81, 0xEC, 0x04, 0x05, 0x00, 0x00 };
+    static const BYTE kAi[9]   = { 0x55, 0x8B, 0xEC, 0x81, 0xEC, 0x08, 0x02, 0x00, 0x00 };
+    static const BYTE kSet[10] = { 0x55, 0x8B, 0xEC, 0x56, 0x8B, 0x75, 0x08, 0x57, 0x8B, 0xF9 };
+    BYTE* call = base + RVA_UI_JlIcoCall;
+    bool ok = !memcmp(base + RVA_UI_AppIcoPath, kIco, 10) && !memcmp(base + RVA_UI_GamesPath, kGp, 9) &&
+              !memcmp(base + RVA_UI_AppInfoStr, kAi, 9) && !memcmp(base + RVA_UI_UtlStrSet, kSet, 10) &&
+              base[RVA_UI_AppsRoot] == 0xA1 && base[RVA_UI_AppsRoot + 5] == 0xC3 &&
+              call[0] == 0xE8 && call + 5 + *(int32_t*)(call + 1) == base + RVA_UI_AppIcoPath &&
+              base[0x30A6B7] == 0x80 && base[0x30A6B8] == 0xBE && *(DWORD*)(base + 0x30A6B9) == 0x4E0 &&     // cmp byte [esi+4E0h],0 (rebuild flag)
+              base[0x30A48B] == 0x89 && base[0x30A48C] == 0x7D && base[0x30A48D] == 0xF4;                  // mov [ebp-0Ch],edi (this)
+    if (!ok) { Log("jumplist-icons: SteamUI code differs - not patched"); return; }
+    if (!g_jlBase) { if (!CheckUiTable(base)) return; g_jlBase = base; }
+    BYTE old5[5]; CopyMemory(old5, call, 5);
+    BYTE nw[5]; nw[0] = 0xE8; *(int32_t*)(nw + 1) = (int32_t)((BYTE*)&JlIconStub - (call + 5));
+    if (PatchBytes(call, old5, nw, 5, "jumplist-icons")) {
+        FlushInstructionCache(GetCurrentProcess(), call, 5);
+        Log("jumplist-icons: ON - missing game icons in the taskbar list are fetched (steam\\games)");
+    }
+}
+
+// vgui_profile_year_in_review (off by default; NOT in any VGui client): "Steam Replay" (the newer
+// client's Menu_YearInReview, its #Menu_Profile_Root supernav's last item, after Inventory and
+// shown when Inventory is) at the end of the main window's <profile name> menu.
+//  - the URL: 2023's public/url_list.txt has no YearInReview; the newer client's has
+//        YearInReview { url "%store%/yearinreview" method "internal" filter "store" }
+//    The list loader (0x2DF2E0, "urls" KeyValues read from the file) gets that entry added to
+//    the KeyValues before it walks them (0x2DF3FF: mov ecx,esi; call GetFirstSubKey), when the
+//    file has none of its own. Nothing is written to disk.
+//  - the menu item: the profile submenu (+2B4h) is filled at 0x4EAA5C..0x4EAAF0 (vt 26Ch
+//    (label, "web/url/<name>")); Groups..Inventory are skipped when bl is set (the same test is
+//    made for the new item). The text is the newer client's, in the client's language
+//    (langstr.h); [locale] profile_year_in_review replaces it.
+static const DWORD RVA_UI_UrlListFirstSub = 0x2DF3FF, RVA_UI_KvGetFirstSubKey = 0x5A49F0,
+                   RVA_UI_ProfileNavEnd = 0x4EAAF0;
+extern "C" DWORD g_yirFirstSub __asm__("g_yirFirstSub");
+extern "C" DWORD g_yirLoadBack __asm__("g_yirLoadBack");
+extern "C" DWORD g_yirMenuBack __asm__("g_yirMenuBack");
+DWORD g_yirFirstSub, g_yirLoadBack, g_yirMenuBack;
+extern "C" void __cdecl UrlKvAddYir(void* root) __asm__("UrlKvAddYir");
+static bool g_yirOn, g_pcalOn;
+static void UrlKvAdd(void* root, const char* name, const char* url, const char* tag) {
+    using FindKey_t = void* (__fastcall*)(void*, void*, const char*);
+    if (((FindKey_t)UiF(F_KV_FindKey))(root, nullptr, name)) { Log("%s: url_list.txt has its own %s", tag, name); return; }
+    void* k = KvSub(root, name);
+    if (!k) return;
+    KvSetStr(k, "url", url);
+    KvSetStr(k, "method", "internal");
+    KvSetStr(k, "filter", "store");
+    Log("%s: %s (%s) added to the URL list", tag, name, url);
+}
+extern "C" void __cdecl UrlKvAddYir(void* root) {
+    if (!root) return;
+    if (g_yirOn) UrlKvAdd(root, "YearInReview", "%store%/yearinreview", "year-in-review");
+    if (g_pcalOn) UrlKvAdd(root, "StorePersonalCalendar", "%store%/personalcalendar/", "personal-calendar");
+}
+extern "C" const char* __cdecl YirLabel() __asm__("YirLabel");
+extern "C" const char* __cdecl YirLabel() {
+    static char buf[128];
+    lstrcpynA(buf, LangStrFor(LS_Menu_YearInReview, "profile_year_in_review", "Steam Replay"), sizeof(buf));
+    return buf;
+}
+extern "C" const char* __cdecl PcalLabel() __asm__("PcalLabel");
+extern "C" const char* __cdecl PcalLabel() {
+    static char buf[128];
+    lstrcpynA(buf, LangStrFor(LS_Menu_PersonalCalendar, "store_personal_calendar", "Personal Calendar"), sizeof(buf));
+    return buf;
+}
+extern "C" DWORD g_pcalMenuBack __asm__("g_pcalMenuBack");
+DWORD g_pcalMenuBack;
+static const char kPcalCmd[] = "web/url/StorePersonalCalendar";
+extern "C" const char* g_pcalCmd __asm__("g_pcalCmd");
+const char* g_pcalCmd = kPcalCmd;
+static const char kYirCmd[] = "web/url/YearInReview";
+extern "C" const char* g_yirCmd __asm__("g_yirCmd");
+const char* g_yirCmd = kYirCmd;
+// replaces "mov ecx,esi; call GetFirstSubKey" (esi = the "urls" KeyValues)
+extern "C" __attribute__((naked)) void UrlListStub() {
+    __asm__ volatile(
+        "pushal\n\t"
+        "pushl %esi\n\t"
+        "calll UrlKvAddYir\n\t"
+        "addl $4, %esp\n\t"
+        "popal\n\t"
+        "movl %esi, %ecx\n\t"
+        "calll *g_yirFirstSub\n\t"
+        "jmpl *g_yirLoadBack\n\t");
+}
+// replaces "mov ecx,[esi+2B4h]" after Inventory (bl set: Groups..Inventory were left out)
+extern "C" __attribute__((naked)) void ProfileNavStub() {
+    __asm__ volatile(
+        "testb %bl, %bl\n\t"
+        "jnz 1f\n\t"
+        "calll YirLabel\n\t"
+        "movl 0x2B4(%esi), %ecx\n\t"
+        "pushl g_yirCmd\n\t"
+        "pushl %eax\n\t"
+        "movl (%ecx), %eax\n\t"
+        "calll *0x26C(%eax)\n\t"
+        "1:\n\t"
+        "movl 0x2B4(%esi), %ecx\n\t"
+        "jmpl *g_yirMenuBack\n\t");
+}
+// replaces "mov ecx,[esi+2ACh]" after Wishlist in the Store menu (always shown, as the newer client's)
+extern "C" __attribute__((naked)) void StoreNavStub() {
+    __asm__ volatile(
+        "calll PcalLabel\n\t"
+        "movl 0x2AC(%esi), %ecx\n\t"
+        "pushl g_pcalCmd\n\t"
+        "pushl %eax\n\t"
+        "movl (%ecx), %eax\n\t"
+        "calll *0x26C(%eax)\n\t"
+        "movl 0x2AC(%esi), %ecx\n\t"
+        "jmpl *g_pcalMenuBack\n\t");
+}
+static const DWORD RVA_UI_StoreNavPoints = 0x4EA948;
+// vgui_store_personal_calendar (off by default; NOT in any VGui client): "Personal Calendar"
+// (the newer client's Menu_PersonalCalendar) in the main window's Store menu between Wishlist
+// and Points Shop, as the newer client's Store supernav; URL list entry StorePersonalCalendar
+// { url "%store%/personalcalendar/" method "internal" filter "store" } added the same way as
+// YearInReview below. [locale] store_personal_calendar replaces the text.
+static void ArmYearInReview(BYTE* base) {
+    g_yirOn = Cfg(L"vgui_profile_year_in_review", 0) != 0;
+    g_pcalOn = Cfg(L"vgui_store_personal_calendar", 0) != 0;
+    if (!g_yirOn && !g_pcalOn) return;
+    auto rel = [&](DWORD at) { return base + at + 5 + *(int32_t*)(base + at + 1); };
+    auto pushStr = [&](DWORD at, const char* s) {
+        return base[at] == 0x68 && !lstrcmpA((const char*)(uintptr_t)*(DWORD*)(base + at + 1), s);   // (operand: relocated address)
+    };
+    static const BYTE kLoad[7] = { 0x8B, 0xCE, 0xE8, 0, 0, 0, 0 };
+    static const BYTE kNav[6]  = { 0x8B, 0x8E, 0xB4, 0x02, 0x00, 0x00 };
+    bool ok = !memcmp(base + RVA_UI_UrlListFirstSub, kLoad, 3) && rel(RVA_UI_UrlListFirstSub + 2) == base + RVA_UI_KvGetFirstSubKey &&
+              base[0x2DF406] == 0x8B && base[0x2DF407] == 0xF8 &&                                   // mov edi,eax
+              pushStr(0x2DF33B, "urls") && pushStr(0x2DF3C2, "method") &&
+              !memcmp(base + RVA_UI_ProfileNavEnd, kNav, 6) &&
+              base[0x4EAA8E] == 0x75 && base[0x4EAA8F] == 0x60 && base[0x4EAA8C] == 0x84 && base[0x4EAA8D] == 0xDB &&   // test bl,bl; jne 4EAAF0
+              pushStr(0x4EAADE, "web/url/CommunityInventory") && pushStr(0x4EAAE3, "#steam_subnav_inventory") &&
+              base[0x4EAAEA] == 0xFF && base[0x4EAAEB] == 0x90 && *(DWORD*)(base + 0x4EAAEC) == 0x26C;
+    static const BYTE kStore[6] = { 0x8B, 0x8E, 0xAC, 0x02, 0x00, 0x00 };
+    ok = ok && !memcmp(base + RVA_UI_StoreNavPoints, kStore, 6) &&
+         pushStr(0x4EA936, "web/url/UserWishlist") && pushStr(0x4EA93B, "#steam_subnav_wishlist") &&
+         pushStr(0x4EA94E, "web/url/PointsShop") && pushStr(0x4EA953, "#steam_subnav_points_shop") &&
+         !memcmp(base + 0x4EA930, kStore, 6);
+    if (!ok) { Log("year-in-review / personal-calendar: SteamUI code differs - not added"); return; }
+    if (!CheckUiTable(base)) { Log("year-in-review / personal-calendar: SteamUI helper table differs - not added"); return; }
+    g_yirFirstSub = (DWORD)(uintptr_t)(base + RVA_UI_KvGetFirstSubKey);
+    g_yirLoadBack = (DWORD)(uintptr_t)(base + RVA_UI_UrlListFirstSub + 7);
+    g_yirMenuBack = (DWORD)(uintptr_t)(base + RVA_UI_ProfileNavEnd + 6);
+    BYTE old7[7]; CopyMemory(old7, base + RVA_UI_UrlListFirstSub, 7);
+    BYTE j7[7] = { 0xE9, 0, 0, 0, 0, 0x90, 0x90 };
+    *(int32_t*)(j7 + 1) = (int32_t)((BYTE*)&UrlListStub - (base + RVA_UI_UrlListFirstSub + 5));
+    BYTE j6[6] = { 0xE9, 0, 0, 0, 0, 0x90 };
+    *(int32_t*)(j6 + 1) = (int32_t)((BYTE*)&ProfileNavStub - (base + RVA_UI_ProfileNavEnd + 5));
+    if (!PatchBytes(base + RVA_UI_UrlListFirstSub, old7, j7, 7, "year-in-review / personal-calendar: URL list loader")) return;
+    FlushInstructionCache(GetCurrentProcess(), base + RVA_UI_UrlListFirstSub, 7);
+    if (g_yirOn && PatchBytes(base + RVA_UI_ProfileNavEnd, kNav, j6, 6, "year-in-review: profile menu")) {
+        FlushInstructionCache(GetCurrentProcess(), base + RVA_UI_ProfileNavEnd, 6);
+        Log("year-in-review: ON - Steam Replay in the profile menu");
+    }
+    if (g_pcalOn) {
+        g_pcalMenuBack = (DWORD)(uintptr_t)(base + RVA_UI_StoreNavPoints + 6);
+        BYTE js[6] = { 0xE9, 0, 0, 0, 0, 0x90 };
+        *(int32_t*)(js + 1) = (int32_t)((BYTE*)&StoreNavStub - (base + RVA_UI_StoreNavPoints + 5));
+        if (PatchBytes(base + RVA_UI_StoreNavPoints, kStore, js, 6, "personal-calendar: Store menu")) {
+            FlushInstructionCache(GetCurrentProcess(), base + RVA_UI_StoreNavPoints, 6);
+            Log("personal-calendar: ON - Personal Calendar in the Store menu");
+        }
+    }
+}
+
+// html_first_load_retry (on by default): a web view's first page.
+// A vgui::HTML panel asks the webhelper for its browser when it is made; an address given
+// before the browser exists (handle +234h < 0) is kept (+29Ch, POST data +2A0h) and sent by the
+// "browser ready" handler (response interface at +E8h, slot 4: 0x821760, PostURL at 0x821F05).
+// That is the path of every new panel that loads at once - the install wizard's EULA page
+// (CInstallSubEULA's "HTMLEULA"), the main window's first Store page - and with the newer
+// webhelper those pages stayed black, with no address, while later loads (browser already
+// there, sent straight away) worked. Here the address the ready handler sends is noted; when
+// the browser reports nothing for it (no start of the request, slot 8 0x823E20; no finish,
+// slot 11 0x8200D0 - an address change, slot 9 0x824130, does not count) within 2 s, it is sent again through
+// PostURL (0x82ACB0), up to 3 times. The panel's destructor (0x81EB40) drops its entry.
+// Log: "html-load: ..." (also when the page answers, with the time it took).
+static const DWORD RVA_UI_HtmlReady = 0x821760, RVA_UI_HtmlStartReq = 0x823E20, RVA_UI_HtmlUrlChanged = 0x824130,
+                   RVA_UI_HtmlFinishReq = 0x8200D0, RVA_UI_HtmlDtor = 0x81EB40, RVA_UI_HtmlPostURL = 0x82ACB0;
+using HtmlResp_t = void (__fastcall*)(BYTE* iface, void* edx, void* msg);
+using HtmlDtor_t = void (__fastcall*)(BYTE* html, void* edx);
+static HtmlResp_t g_hlReadyOrig, g_hlStartOrig, g_hlUrlOrig, g_hlFinishOrig;
+static HtmlDtor_t g_hlDtorOrig;
+static BYTE* g_hlBase;
+struct HlRec { BYTE* html; DWORD at, first; int tries; char url[1024]; };
+static HlRec g_hl[8];
+static UINT_PTR g_hlTimer;
+static int g_hlLogs;
+static void CALLBACK HlTimer(HWND, UINT, UINT_PTR id, DWORD) {
+    KillTimer(nullptr, id);
+    if (id == g_hlTimer) g_hlTimer = 0;
+    DWORD now = GetTickCount();
+    bool more = false;
+    for (auto& r : g_hl) {
+        if (!r.html) continue;
+        if (now - r.at < 1900) { more = true; continue; }
+        if (r.tries >= 3 || *(int*)(r.html + 0x234) < 0) {
+            Log("html-load: %s - no answer from the browser after %d tries, given up", r.url, r.tries);
+            r.html = nullptr; continue;
+        }
+        r.tries++; r.at = now;
+        Log("html-load: %s - no answer from the browser in 2 s, sent again (%d)", r.url, r.tries);
+        ((void (__thiscall*)(void*, const char*, const char*))(g_hlBase + RVA_UI_HtmlPostURL))(r.html, r.url, "");
+        more = true;
+    }
+    if (more && !g_hlTimer) g_hlTimer = SetTimer(nullptr, 0, 2000, HlTimer);
+}
+static void HlAnswered(BYTE* iface, const char* what) {
+    BYTE* html = iface - 0xE8;
+    for (auto& r : g_hl) if (r.html == html) {
+        if (r.tries || g_hlLogs < 20) { g_hlLogs++; Log("html-load: %s - %s after %lu ms%s", r.url, what, GetTickCount() - r.first, r.tries ? " (after sending it again)" : ""); }
+        r.html = nullptr;
+    }
+}
+// html_eula_hide_store_header (off by default; not in any client): the install wizard's EULA
+// page (store.steampowered.com/eula/...) now comes with the store's own header and menu bar
+// (its narrow-window layout) above the agreement. The web views given such an address
+// (HTML::OpenURL, 0x829CE0) are noted; each time their page reports a new address or finishes
+// loading, a style sheet hiding those parts is put into it (HTML::RunJavascript, 0x82BE40), so
+// only the agreement and its language picker remain. html_eula_hide_css replaces the list of
+// what is hidden (CSS selectors). Log: "html-eula: ...".
+static bool g_hlRetry, g_eulaCss;
+static void HlDiag(const char* fmt, ...);
+static BYTE* g_eulaHtml[4];
+static char g_eulaJs[4096];            // (prefix + up to 1400 selector characters + the fitting rules)
+static const DWORD RVA_UI_HtmlRunJs = 0x82BE40;
+static bool EulaTracked(BYTE* html) { for (BYTE* h : g_eulaHtml) if (h && h == html) return true; return false; }
+static void EulaTrack(BYTE* html) {
+    if (EulaTracked(html)) return;
+    for (BYTE*& h : g_eulaHtml) if (!h) { h = html; return; }
+    g_eulaHtml[0] = html;
+}
+static void EulaApply(BYTE* iface, const char* when) {
+    BYTE* html = iface - 0xE8;
+    if (!g_eulaCss || !EulaTracked(html)) return;
+    // (RunJavascript is slot 0 of the panel's web view interface at +ECh - its "this" is that
+    //  interface: browser handle at +148h there = the panel's +234h)
+    ((void (__thiscall*)(void*, const char*))(g_hlBase + RVA_UI_HtmlRunJs))(html + 0xEC, g_eulaJs);
+    static int logs;
+    if (logs++ < 6) Log("html-eula: store header hidden (%s)", when);
+}
+static void __fastcall HlReady_Hook(BYTE* iface, void* edx, void* msg) {
+    {
+        BYTE* h = iface - 0xE8; const char* u = *(const char**)(h + 0x29C);
+        char uu[160]; lstrcpynA(uu, u && *u ? u : "(none)", sizeof(uu));
+        HlDiag("view %p: browser ready (handle %d), kept address: %s", h, *(int*)(h + 0x234), uu);
+    }
+    if (!g_hlRetry) { g_hlReadyOrig(iface, edx, msg); return; }
+    BYTE* html = iface - 0xE8;
+    const char* u = *(const char**)(html + 0x29C);
+    const char* p = *(const char**)(html + 0x2A0);
+    char url[1024]; url[0] = 0;
+    if (u && *u && !(p && *p)) lstrcpynA(url, u, sizeof(url));
+    g_hlReadyOrig(iface, edx, msg);
+    if (!url[0]) return;
+    HlRec* slot = nullptr;
+    for (auto& r : g_hl) if (r.html == html) slot = &r;
+    if (!slot) for (auto& r : g_hl) if (!r.html) { slot = &r; break; }
+    if (!slot) { slot = &g_hl[0]; for (auto& r : g_hl) if (r.at < slot->at) slot = &r; }   // (oldest goes)
+    slot->html = html; slot->at = slot->first = GetTickCount(); slot->tries = 0;
+    lstrcpynA(slot->url, url, sizeof(slot->url));
+    if (g_hlLogs < 20) { g_hlLogs++; Log("html-load: browser ready, kept address sent: %s", url); }
+    if (!g_hlTimer) g_hlTimer = SetTimer(nullptr, 0, 2000, HlTimer);
+}
+static void __fastcall HlStart_Hook(BYTE* iface, void* edx, void* msg)  { HlDiag("view %p: request started", iface - 0xE8); HlAnswered(iface, "request started"); g_hlStartOrig(iface, edx, msg); }
+// (an address change alone is no answer: a new browser reports its blank start page first - the
+//  main window's first Store page got only that, and stayed black)
+static void __fastcall HlUrl_Hook(BYTE* iface, void* edx, void* msg)    { HlDiag("view %p: address changed", iface - 0xE8); g_hlUrlOrig(iface, edx, msg); EulaApply(iface, "address changed"); }
+static void __fastcall HlFinish_Hook(BYTE* iface, void* edx, void* msg) { HlDiag("view %p: request finished", iface - 0xE8); HlAnswered(iface, "request finished"); g_hlFinishOrig(iface, edx, msg); EulaApply(iface, "page loaded"); }
+static void __fastcall HlDtor_Hook(BYTE* html, void* edx) {
+    for (auto& r : g_hl) if (r.html == html) r.html = nullptr;
+    for (BYTE*& h : g_eulaHtml) if (h == html) h = nullptr;
+    g_hlDtorOrig(html, edx);
+}
+// html_post_fix (on by default; 1 = form, 2 = GET, 0 = off): pages the client opens with POST
+// data (vgui::HTML::OpenURL 0x829CE0 (url, post) -> PostURL -> the webhelper's LoadRequest): the
+// install wizard's EULA page (CInstallSubEULA 0x176EB4, its URL with "l=<language>&cc=<country>
+// &client=1" from 0x4EC770 as POST data) stayed a black box with the newer webhelper. Newer CEF
+// refuses a LoadRequest whose origin is not the frame's current one (a new browser is on
+// about:blank) and ends the page's renderer ("bad IPC message", INVALID_INITIATOR_ORIGIN) - so
+// nothing is drawn. A GET loads, but the store then answers with its full page (menu bar,
+// wishlist...), not the bare EULA the client's POST gets.
+//  1: the address becomes a small data: page holding a form with the same fields, posted at
+//     once by the page itself (a page's own form post is allowed anywhere) - the store gets the
+//     POST the client meant, and answers with the bare EULA as before.
+//  2: the data goes after a '?' instead (a GET), as the main window's own pages do (0x1FEC67).
+// http(s) only. Log: "html-post: <url> - POST sent through a form" / "... as the query".
+using HtmlOpen_t = void (__fastcall*)(void*, void*, const char*, const char*);
+static HtmlOpen_t g_htmlOpenOrig;
+static int g_htmlPostMode;
+struct SBuf { char* p; int n, cap; bool ok; };
+static void SbAdd(SBuf& b, const char* s, int n = -1) {
+    if (n < 0) n = lstrlenA(s);
+    if (!b.ok || b.n + n + 1 > b.cap) { b.ok = false; return; }
+    CopyMemory(b.p + b.n, s, n); b.n += n; b.p[b.n] = 0;
+}
+static void SbAddEsc(SBuf& b, const char* s, int n) {          // HTML attribute text
+    for (int i = 0; i < n; i++) {
+        char c = s[i];
+        if (c == '&') SbAdd(b, "&amp;"); else if (c == '"') SbAdd(b, "&quot;");
+        else if (c == '<') SbAdd(b, "&lt;"); else if (c == '>') SbAdd(b, "&gt;"); else SbAdd(b, &c, 1);
+    }
+}
+static int HexVal(char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; }
+static void SbAddFormValue(SBuf& b, const char* s, int n) {    // urlencoded -> plain, then escaped
+    char tmp[1024]; int t = 0;
+    for (int i = 0; i < n && t < (int)sizeof(tmp) - 1; i++) {
+        if (s[i] == '+') tmp[t++] = ' ';
+        else if (s[i] == '%' && i + 2 < n && HexVal(s[i + 1]) >= 0 && HexVal(s[i + 2]) >= 0) { tmp[t++] = (char)(HexVal(s[i + 1]) * 16 + HexVal(s[i + 2])); i += 2; }
+        else tmp[t++] = s[i];
+    }
+    SbAddEsc(b, tmp, t);
+}
+static bool HtmlPostFormUrl(const char* url, const char* post, char* out, int cap) {
+    static char html[6144];                          // (the UI thread only; no big stack buffers)
+    SBuf h = { html, 0, (int)sizeof(html), true };
+    html[0] = 0;
+    SbAdd(h, "<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body style=\"margin:0;background:#000\"><form method=\"post\" action=\"");
+    SbAddEsc(h, url, lstrlenA(url));
+    SbAdd(h, "\">");
+    for (const char* p = post; *p; ) {
+        const char* e = p; while (*e && *e != '&') e++;
+        const char* eq = p; while (eq < e && *eq != '=') eq++;
+        if (eq > p) {
+            SbAdd(h, "<input type=\"hidden\" name=\"");
+            SbAddFormValue(h, p, (int)(eq - p));
+            SbAdd(h, "\" value=\"");
+            if (eq < e) SbAddFormValue(h, eq + 1, (int)(e - eq - 1));
+            SbAdd(h, "\">");
+        }
+        p = *e ? e + 1 : e;
+    }
+    SbAdd(h, "</form><script>document.forms[0].submit()</script></body></html>");
+    if (!h.ok) return false;
+    SBuf o = { out, 0, cap, true };
+    out[0] = 0;
+    SbAdd(o, "data:text/html;charset=utf-8,");
+    static const char hx[] = "0123456789ABCDEF";
+    for (const unsigned char* c = (const unsigned char*)html; *c; c++) {
+        if ((*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') || (*c >= '0' && *c <= '9') || *c == '-' || *c == '.' || *c == '_' || *c == '~') SbAdd(o, (const char*)c, 1);
+        else { char e3[3] = { '%', hx[*c >> 4], hx[*c & 15] }; SbAdd(o, e3, 3); }
+    }
+    return o.ok;
+}
+// html_load_log (off by default, 80 lines): which web view is sent which address, with its browser
+// handle (+234h; -1 = no browser yet, so the address is kept) and the caller in SteamUI, then
+// what each web view hears back - for the main window's first Store page, which stays black.
+static int g_hlDiag;
+static void HlDiag(const char* fmt, ...) {
+    if (g_hlDiag <= 0) return;
+    g_hlDiag--;
+    char b[600]; va_list ap; va_start(ap, fmt); wvsprintfA(b, fmt, ap); va_end(ap);
+    Log("html-diag: %s", b);
+}
+static void __fastcall HtmlOpen_Hook(void* self, void* edx, const char* url, const char* post) {
+    if (g_hlDiag > 0) {
+        char u[220]; lstrcpynA(u, url ? url : "(null)", sizeof(u));
+        HlDiag("OpenURL view %p handle %d from SteamUI+%#x: %s%s", self, *(int*)((BYTE*)self + 0x234),
+               (unsigned)((BYTE*)__builtin_return_address(0) - g_hlBase), u, post && *post ? " (with POST data)" : "");
+    }
+    if (g_eulaCss && url) {
+        const char* h = url;
+        if (!_strnicmp_ascii(h, "https://", 8)) h += 8; else if (!_strnicmp_ascii(h, "http://", 7)) h += 7; else h = nullptr;
+        if (h && !_strnicmp_ascii(h, "store.steampowered.com/eula/", 28)) {
+            EulaTrack((BYTE*)self);
+            static int logs;
+            if (logs++ < 6) Log("html-eula: %s - the store header will be hidden on this page", url);
+        }
+    }
+    if (g_htmlPostMode && url && post && *post && (!_strnicmp_ascii(url, "https://", 8) || !_strnicmp_ascii(url, "http://", 7))) {
+        const char* data = post[0] == '&' || post[0] == '?' ? post + 1 : post;
+        int ul = lstrlenA(url), pl = lstrlenA(data);
+        static int logged;
+        if (g_htmlPostMode == 1 && ul + pl < 2048) {
+            const int cap = 24576;
+            char* f = (char*)HeapAlloc(GetProcessHeap(), 0, cap);
+            if (f && HtmlPostFormUrl(url, data, f, cap)) {
+                if (logged++ < 10) Log("html-post: %s - POST sent through a form (data: page)", url);
+                g_htmlOpenOrig(self, edx, f, "");
+                HeapFree(GetProcessHeap(), 0, f);
+                return;
+            }
+            if (f) HeapFree(GetProcessHeap(), 0, f);
+        }
+        char* get = (char*)HeapAlloc(GetProcessHeap(), 0, ul + pl + 2);
+        if (get) {
+            bool hasQ = false;
+            for (const char* c = url; *c && *c != '#'; c++) if (*c == '?') { hasQ = true; break; }
+            lstrcpyA(get, url);
+            get[ul] = hasQ ? '&' : '?';
+            lstrcpyA(get + ul + 1, data);
+            if (logged++ < 10) Log("html-post: %s - POST data sent as the query instead", url);
+            g_htmlOpenOrig(self, edx, get, "");
+            HeapFree(GetProcessHeap(), 0, get);
+            return;
+        }
+    }
+    g_htmlOpenOrig(self, edx, url, post);
+}
+static void ArmHtmlPostAsGet(BYTE* base) {
+    g_htmlPostMode = Cfg(L"html_post_fix", Cfg(L"html_post_as_get", 1) ? 1 : 0);
+    if (g_htmlPostMode < 0 || g_htmlPostMode > 2) g_htmlPostMode = 1;
+    if (!g_htmlPostMode && !g_eulaCss && !g_hlDiag) return;
+    static const BYTE k[] = { 0x55, 0x8B, 0xEC, 0x5D, 0xE9 };
+    if (memcmp(base + 0x829CE0, k, sizeof(k)) || base + 0x829CE9 + *(int32_t*)(base + 0x829CE5) != base + RVA_UI_HtmlPostURL ||
+        base[0x176EB4] != 0xE8 || base + 0x176EB9 + *(int32_t*)(base + 0x176EB5) != base + 0x829CE0) {
+        Log("html-post: SteamUI's HTML OpenURL differs - not armed"); return;
+    }
+    if (!Hook(base + 0x829CE0, (void*)HtmlOpen_Hook, (void**)&g_htmlOpenOrig, "html-post: HTML OpenURL")) { g_eulaCss = false; return; }
+    if (g_htmlPostMode)
+        Log("html-post: ON - pages opened with POST data are %s (the install EULA)",
+            g_htmlPostMode == 1 ? "posted by a form on a data: page" : "sent as GET with the data as the query");
+}
+static void ArmHtmlFirstLoad(BYTE* base) {
+    g_hlRetry = Cfg(L"html_first_load_retry", 1) != 0;
+    g_hlDiag = Cfg(L"html_load_log", 0) ? 80 : 0;
+    g_hlBase = base;
+    g_eulaCss = Cfg(L"html_eula_hide_store_header", 0) != 0;
+    if (g_eulaCss) {
+        static const BYTE kJs[] = { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x28, 0x56, 0x57, 0x6A, 0x18, 0x8B, 0xF9 };
+        const DWORD lb0 = (DWORD)(uintptr_t)base;
+        if (memcmp(base + RVA_UI_HtmlRunJs, kJs, sizeof(kJs)) ||
+            base[0x81EB5C] != 0xC7 || base[0x81EB5D] != 0x86 || *(DWORD*)(base + 0x81EB5E) != 0xEC ||       // mov [esi+0ECh], vtbl
+            *(DWORD*)(base + 0x81EB62) != lb0 + 0xB7A17C || *(DWORD*)(base + 0xB7A17C) != lb0 + RVA_UI_HtmlRunJs ||
+            base[0x82BF37] != 0x8B || base[0x82BF38] != 0x87 || *(DWORD*)(base + 0x82BF39) != 0x148) {      // mov eax,[edi+148h]
+            Log("html-eula: SteamUI's HTML RunJavascript differs - not armed"); g_eulaCss = false;
+        }
+        else {
+            WCHAR w[600]; CfgStr(L"html_eula_hide_css", L"", w, 600);
+            char sel[1200];
+            if (w[0]) WideCharToMultiByte(CP_UTF8, 0, w, -1, sel, sizeof(sel), nullptr, nullptr);
+            else lstrcpyA(sel, "[data-featuretarget=\"store-menu-v7\"], .StoreMenuLoadingPlaceholder, #responsive_store_nav_ctn, "
+                               "#responsive_store_nav_overlay, #responsive_store_search_overlay, [data-cart-banner-spot], "
+                               ".responsive_local_menu_tab, .responsive_page_menu_ctn, #global_header, .responsive_header, "
+                               "#store_header, #footer, #footer_spacer, .responsive_footer");
+            char esc[1400]; int e = 0;                                 // (into a JS string)
+            for (const char* c = sel; *c && e < (int)sizeof(esc) - 3; c++) {
+                if (*c == '\\' || *c == '\'') esc[e++] = '\\';
+                if (*c == '\r' || *c == '\n') continue;
+                esc[e++] = *c;
+            }
+            esc[e] = 0;
+            lstrcpyA(g_eulaJs, "(function(){if(document.getElementById('sc_ext_eula_css'))return;"
+                               "var s=document.createElement('style');s.id='sc_ext_eula_css';s.textContent='");
+            lstrcatA(g_eulaJs, esc);                           // (wsprintf stops at 1024 characters)
+            // ... and the agreement fitted to the dialog: no space kept for the hidden menu, no fixed
+            // store width (the text wraps instead of running off to the right)
+            lstrcatA(g_eulaJs, "{display:none!important}"
+                "html,body{min-width:0!important;overflow-x:hidden!important;margin-top:0!important;padding-top:0!important}"
+                ".responsive_page_frame,.responsive_page_content,.responsive_page_template_content,#main,#eula_main"
+                "{min-width:0!important;width:auto!important;max-width:none!important;margin-left:0!important;margin-right:0!important;"
+                "margin-top:0!important;padding-top:0!important;box-sizing:border-box!important}"
+                "#eula_main{padding:8px 12px!important}"
+                "#eula_language_select{width:100%!important;max-width:100%!important}"
+                "#eula_content{overflow-wrap:anywhere!important;word-wrap:break-word!important}"
+                "#eula_content img,#eula_content table{max-width:100%!important;height:auto!important}"
+                "';(document.head||document.documentElement).appendChild(s);})();");
+            Log("html-eula: ON - the install EULA page's store header is hidden (%s)", sel);
+        }
+    }
+    ArmHtmlPostAsGet(base);
+    if (!g_hlRetry && !g_eulaCss && !g_hlDiag) return;
+    const DWORD lb = (DWORD)(uintptr_t)base;      // (absolute operands and table entries are relocated)
+    struct Sig { DWORD rva; BYTE b[12]; int n; };
+    static const Sig sigs[] = {
+        { RVA_UI_HtmlReady,      { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x28, 0x56, 0x57, 0x8B, 0xF1, 0xC7, 0x45 }, 12 },
+        { RVA_UI_HtmlStartReq,   { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x10, 0x53, 0x8B, 0xD9, 0x56, 0x8B, 0x75 }, 12 },
+        { RVA_UI_HtmlUrlChanged, { 0x55, 0x8B, 0xEC, 0x53, 0x56, 0x8B, 0x75, 0x08, 0x8B, 0xD9, 0x57, 0x8B }, 12 },
+        { RVA_UI_HtmlFinishReq,  { 0x55, 0x8B, 0xEC, 0x56, 0x57, 0x6A, 0x10, 0x8B, 0xF9, 0xE8 }, 10 },
+        { RVA_UI_HtmlDtor,       { 0x55, 0x8B, 0xEC, 0x51, 0x53, 0x56, 0x8B, 0xF1, 0x57, 0x8B, 0x46, 0x04 }, 12 },
+        { 0x821EE3,              { 0x8B, 0x9E, 0xB4, 0x01, 0x00, 0x00 }, 6 },                     // mov ebx,[esi+1B4h] (kept address)
+        { 0x821EED,              { 0x8B, 0x86, 0xB8, 0x01, 0x00, 0x00 }, 6 },                     // mov eax,[esi+1B8h] (kept POST data)
+        { 0x82AD2D,              { 0x83, 0xBF, 0x34, 0x02, 0x00, 0x00, 0x00 }, 7 },               // cmp [edi+234h],0 (browser handle)
+        { RVA_UI_HtmlPostURL,    { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x28, 0x53, 0x56, 0x57, 0x8B, 0xF9, 0xE8 }, 12 },
+    };
+    for (const auto& s : sigs) if (memcmp(base + s.rva, s.b, s.n)) { Log("html-load: SteamUI's HTML code differs at %#x - not armed", (unsigned)s.rva); return; }
+    const DWORD vt = 0xB7A068;                                       // vgui::HTML's response interface (+E8h)
+    auto slot = [&](int i) { return *(DWORD*)(base + vt + i * 4) - lb; };
+    if (*(DWORD*)(base + 0x81EB52 + 6) != lb + vt || slot(4) != RVA_UI_HtmlReady || slot(8) != RVA_UI_HtmlStartReq ||
+        slot(9) != RVA_UI_HtmlUrlChanged || slot(11) != RVA_UI_HtmlFinishReq || !(base[0x821F05] == 0xE8 && base + 0x821F0A + *(int32_t*)(base + 0x821F06) == base + RVA_UI_HtmlPostURL)) {
+        Log("html-load: SteamUI's HTML response table differs - not armed"); return;
+    }
+    g_hlBase = base;
+    bool ok = Hook(base + RVA_UI_HtmlReady, (void*)HlReady_Hook, (void**)&g_hlReadyOrig, "html-load: browser ready");
+    ok = ok && Hook(base + RVA_UI_HtmlStartReq, (void*)HlStart_Hook, (void**)&g_hlStartOrig, "html-load: start request");
+    ok = ok && Hook(base + RVA_UI_HtmlUrlChanged, (void*)HlUrl_Hook, (void**)&g_hlUrlOrig, "html-load: URL changed");
+    ok = ok && Hook(base + RVA_UI_HtmlFinishReq, (void*)HlFinish_Hook, (void**)&g_hlFinishOrig, "html-load: finish request");
+    ok = ok && Hook(base + RVA_UI_HtmlDtor, (void*)HlDtor_Hook, (void**)&g_hlDtorOrig, "html-load: ~HTML");
+    if (ok && g_hlRetry) Log("html-load: ON - a new web view's first page is sent again when the browser does not answer");
+    if (!ok) g_eulaCss = false;
 }
 
 static void ArmFriendsMenuInvisible(BYTE* base) {
@@ -16403,8 +17914,22 @@ static void SetAddPageRawTitle(void* dlg, void* page, const char* tok, const wch
     ((void (__thiscall*)(void*, int, void*))(g_uiBase + RVA_SET_ListItemFont))(list, item, *(void**)((BYTE*)dlg + SD_ListFont));
     ((void (__thiscall*)(void*))UiF(F_KV_DeleteThis))(kv);
 }
+// vgui_settings_hide_library: the "Library" page (#Steam_Library, dialog +280h) holds the CEF
+// library's settings (display size, low bandwidth / performance, community content, left
+// column icons), which the VGui library does not use. It is not added to the list; the page
+// itself still exists (the dialog keeps it and saves it as before), only hidden.
+static bool g_setHideLib;
+static const DWORD RVA_SET_TitleLibrary = 0xA012BC;
+static const int   SD_LibraryPage = 0x280;
 static void __fastcall SetAddPage_Hook(void* dlg, void* edx, void* page, const char* title, int flag) {
     (void)edx;
+    if (g_setHideLib && page && title == (const char*)(g_uiBase + RVA_SET_TitleLibrary) &&
+        *(void**)dlg == g_uiBase + RVA_SET_DlgVtbl && page == *(void**)((BYTE*)dlg + SD_LibraryPage)) {
+        ((SetBool_t)VSLOT(page, VT_PanelSetVisible))(page, false);
+        static bool logged;
+        if (!logged) { logged = true; Log("vgui-settings: the Library page (CEF library settings) left out"); }
+        return;
+    }
     g_setAddOrig(dlg, page, title, flag);
     if (!page || *(void**)dlg != g_uiBase + RVA_SET_DlgVtbl) return;
     if (g_setOldIgOn && title == (const char*)(g_uiBase + RVA_SET_TitleInGame) && page == *(void**)((BYTE*)dlg + SD_InGame)) {
@@ -16420,7 +17945,8 @@ struct SetSig { DWORD rva; BYTE b[20]; int n; };
 static void ArmVguiSettingsPages(BYTE* base) {
     g_setVoiceOn = Cfg(L"vgui_settings_voice", 1) != 0;
     g_setOldIgOn = Cfg(L"vgui_settings_classic_ingame", 1) != 0;
-    if (!g_setVoiceOn && !g_setOldIgOn) return;
+    g_setHideLib = Cfg(L"vgui_settings_hide_library", 0) != 0;
+    if (!g_setVoiceOn && !g_setOldIgOn && !g_setHideLib) return;
     if (!CheckUiTable(base)) { Log("vgui-settings: VGui tables do not match - Voice / classic In-Game pages not added"); return; }
     static const SetSig sigs[] = {
         { RVA_SET_AddPage,        { 0x55, 0x8B, 0xEC, 0x8B, 0x45, 0x08, 0x53, 0x56, 0x57, 0x8B, 0xF9, 0x85 }, 12 },
@@ -16430,6 +17956,7 @@ static void ArmVguiSettingsPages(BYTE* base) {
         { 0x181ABC,               { 0x8B, 0x8F, 0x88, 0x02, 0x00, 0x00 }, 6 },                    //   row font
         { 0x181395,               { 0xFF, 0xB7, 0x60, 0x02, 0x00, 0x00, 0x8B, 0xCF, 0xE8 }, 9 },  // In-Game page
         { 0x1813E5,               { 0xFF, 0xB7, 0x5C, 0x02, 0x00, 0x00, 0x8B, 0xCF, 0xE8 }, 9 },  // Cloud page
+        { 0x1813BD,               { 0xFF, 0xB7, 0x80, 0x02, 0x00, 0x00, 0x8B, 0xCF, 0xE8 }, 9 },  // Library page
         { RVA_SET_KvSetWString,   { 0x55, 0x8B, 0xEC, 0x56, 0x8B, 0x75, 0x08, 0x85, 0xF6, 0x74, 0x7A, 0x53 }, 12 },
         { RVA_SET_ListItemFont,   { 0x55, 0x8B, 0xEC, 0x56, 0x8B, 0xF1, 0x57, 0x8B, 0x7D, 0x0C, 0x3B, 0xBE }, 12 },
         { RVA_SET_MicGet,         { 0x55, 0x8B, 0xEC, 0xE8, 0x08, 0xF9, 0xF7, 0xFF, 0x8B, 0xC8, 0x8B, 0x10, 0x8B, 0x82, 0x7C, 0x02, 0x00, 0x00 }, 18 },
@@ -16470,6 +17997,8 @@ static void ArmVguiSettingsPages(BYTE* base) {
     CopyMemory(&r1, base + 0x18139E, 4); CopyMemory(&r2, base + 0x1813EE, 4); CopyMemory(&r3, base + 0x181AC7, 4);
     if (base[0x181390] != 0x68 || t1 != (DWORD)(uintptr_t)(base + RVA_SET_TitleInGame) ||
         base[0x1813E0] != 0x68 || t2 != (DWORD)(uintptr_t)(base + RVA_SET_TitleCloud) ||
+        base[0x1813B8] != 0x68 || *(DWORD*)(base + 0x1813B9) != (DWORD)(uintptr_t)(base + RVA_SET_TitleLibrary) ||
+        lstrcmpA((const char*)(base + RVA_SET_TitleLibrary), "#Steam_Library") ||
         base + 0x18139D + 5 + r1 != base + RVA_SET_AddPage || base + 0x1813ED + 5 + r2 != base + RVA_SET_AddPage ||
         base[0x181AC6] != 0xE8 || base + 0x181AC6 + 5 + r3 != base + RVA_SET_ListItemFont) { ok = false; Log("vgui-settings: Settings dialog page list does not match"); }
     void** ig = (void**)(base + RVA_SET_InGameVtbl);
@@ -16511,8 +18040,9 @@ static void ArmVguiSettingsPages(BYTE* base) {
     if (!g_svVtbl || !g_soVtbl) return;
     if (!Hook(base + RVA_SET_AddPage, (void*)&SetAddPage_Hook, (void**)&g_setAddOrig, "vgui-settings: Settings add-page helper")) return;
     MH_STATUS st = MH_EnableHook(base + RVA_SET_AddPage);
-    if (st == MH_OK) Log("vgui-settings: ON -%s%s", g_setVoiceOn ? " Voice page after Cloud" : "",
-                         g_setOldIgOn ? (g_setVoiceOn ? ", classic In-Game page after In-Game" : " classic In-Game page after In-Game") : "");
+    if (st == MH_OK) Log("vgui-settings: ON -%s%s%s", g_setVoiceOn ? " Voice page after Cloud" : "",
+                         g_setOldIgOn ? (g_setVoiceOn ? ", classic In-Game page after In-Game" : " classic In-Game page after In-Game") : "",
+                         g_setHideLib ? ((g_setVoiceOn || g_setOldIgOn) ? ", Library page hidden" : " Library page hidden") : "");
     else Log("vgui-settings: MH_EnableHook failed (%d)", (int)st);
 }
 
@@ -16746,6 +18276,10 @@ static void OnSteamUI(BYTE* base) {
     ArmVguiSoundtracks(base);         // View > Soundtracks -> the VGui Music page
     ArmJoinLog(base);                 // Join Game diagnostics (log only)
     ArmFriendsMenuInvisible(base);    // Invisible in the main window Friends menu
+    ArmJumplistStatuses(base);        // more statuses in the taskbar list
+    ArmJumplistIcons(base);           // game icons in its recent games
+    ArmYearInReview(base);            // Steam Replay (profile menu) / Personal Calendar (Store menu), if asked for
+    ArmHtmlFirstLoad(base);           // a new web view's first page sent again if the browser does not answer
     ArmDpiScalingOption(base);        // Settings > Interface DPI scaling checkbox on Windows 7
     ArmVguiSettingsPages(base);       // Settings: classic Voice page + classic In-Game page
     ArmEolCountdownNegative(base);    // end-of-support banner counts below 0, if asked for
@@ -17501,6 +19035,161 @@ static void SetupPrivateBetas() {
 }
 
 // ===========================================================================
+// workshop_keep_removed_items (0 = off, the default): Workshop items removed on the server side
+// stay on disk. The client's Workshop sync (steamclient 0x3C6650, per app) drops an installed
+// item, after which its folder under steamapps\workshop\content\<appid> is deleted, when:
+//   (1) it is no longer in your subscription list from the server ("Detected workshop change :
+//       removing unsubscribed item") - an item deleted/banned on the server leaves your
+//       subscriptions too, but so does unsubscribing on the Workshop web page;
+//   (2) its details come back as FileNotFound (9) / AccessDenied (15) / NoMatch (42) - deleted,
+//       banned or made private ("removing unknown item").
+//  1 = only items Steam reports as gone are kept: (2) always, and (1) when the item's last
+//      details already said gone.
+//  2 = also any item that just leaves your subscriptions (1), unless it was unsubscribed through
+//      the client or a game (UnsubscribeItem; its completion at 0x70BF80 is noted), which still
+//      removes it. Items unsubscribed on the web page are kept too (delete their folders yourself).
+// A kept item stays as it was (installed, listed in appworkshop_<appid>.acf); it is not
+// downloaded again. Log: "workshop-keep: [AppID n] item <id> - ... kept" (once per item).
+static int g_wsKeep;
+static CRITICAL_SECTION g_wsLock;
+static unsigned long long g_wsUnsub[32]; static DWORD g_wsUnsubApp[32]; static int g_wsUnsubN;
+static unsigned long long g_wsLogged[64]; static int g_wsLoggedN;
+extern "C" BYTE g_wsTmp __asm__("g_wsTmp");
+extern "C" DWORD g_wsUnsubBack __asm__("g_wsUnsubBack");
+extern "C" DWORD g_wsUnsubKeep __asm__("g_wsUnsubKeep");
+extern "C" DWORD g_wsUnkBack __asm__("g_wsUnkBack");
+extern "C" DWORD g_wsUnkKeep __asm__("g_wsUnkKeep");
+BYTE g_wsTmp; DWORD g_wsUnsubBack, g_wsUnsubKeep, g_wsUnkBack, g_wsUnkKeep;
+static bool WsGone(int r) { return r == 9 || r == 15 || r == 42; }
+static const char* WsId(unsigned long long v, char* buf) {      // (wvsprintf has no 64-bit numbers)
+    char t[24]; int n = 0;
+    do { t[n++] = (char)('0' + v % 10); v /= 10; } while (v && n < 23);
+    for (int i = 0; i < n; i++) buf[i] = t[n - 1 - i];
+    buf[n] = 0; return buf;
+}
+static void WsLogOnce(DWORD app, unsigned long long id, const char* why) {
+    EnterCriticalSection(&g_wsLock);
+    bool seen = false;
+    for (int i = 0; i < g_wsLoggedN; i++) if (g_wsLogged[i] == id) { seen = true; break; }
+    if (!seen && g_wsLoggedN < 64) g_wsLogged[g_wsLoggedN++] = id;
+    LeaveCriticalSection(&g_wsLock);
+    char ib[24];
+    if (!seen) Log("workshop-keep: [AppID %u] item %s - %s, kept (files stay)", (unsigned)app, WsId(id, ib), why);
+}
+using WsUnsubDone_t = void (__fastcall*)(void*, void*, DWORD, DWORD, DWORD);
+static WsUnsubDone_t g_wsUnsubDoneOrig;
+static void __fastcall WsUnsubDone_Hook(void* self, void* edx, DWORD app, DWORD lo, DWORD hi) {
+    unsigned long long id = ((unsigned long long)hi << 32) | lo;
+    EnterCriticalSection(&g_wsLock);
+    int k = g_wsUnsubN < 32 ? g_wsUnsubN++ : (int)(GetTickCount() % 32);
+    g_wsUnsub[k] = id; g_wsUnsubApp[k] = app;
+    LeaveCriticalSection(&g_wsLock);
+    g_wsUnsubDoneOrig(self, edx, app, lo, hi);
+}
+// (1): the item left your subscriptions - true = keep it (as if it were still in the list)
+extern "C" int __cdecl WsKeepUnsub(DWORD app, BYTE* item) __asm__("WsKeepUnsub");
+extern "C" int __cdecl WsKeepUnsub(DWORD app, BYTE* item) {
+    if (!item) return 0;
+    unsigned long long id = *(unsigned long long*)item;
+    int r = *(int*)(item + 0x3C);
+    if (WsGone(r)) { WsLogOnce(app, id, "left your subscriptions, reported gone on the server"); return 1; }
+    if (g_wsKeep < 2) return 0;
+    bool byClient = false;
+    EnterCriticalSection(&g_wsLock);
+    for (int i = 0; i < g_wsUnsubN; i++)
+        if (g_wsUnsub[i] == id && g_wsUnsubApp[i] == app) { byClient = true; g_wsUnsub[i] = 0; break; }
+    LeaveCriticalSection(&g_wsLock);
+    char ib[24];
+    if (byClient) { Log("workshop-keep: [AppID %u] item %s - unsubscribed through the client, removed as usual", (unsigned)app, WsId(id, ib)); return 0; }
+    WsLogOnce(app, id, "left your subscriptions (not through the client)");
+    return 1;
+}
+// (2): details say deleted / banned / private - true = keep it
+extern "C" int __cdecl WsKeepUnknown(DWORD app, BYTE* item) __asm__("WsKeepUnknown");
+extern "C" int __cdecl WsKeepUnknown(DWORD app, BYTE* item) {
+    if (!item) return 0;
+    char why[64]; wsprintfA(why, "gone on the server (result %d)", *(int*)(item + 0x3C));
+    WsLogOnce(app, *(unsigned long long*)item, why);
+    return 1;
+}
+// replaces "mov ebx,[ebp-14h]; xor eax,eax" at 0x3C6763 (edi = item, [ebp-8] = per-app object, [obj] = appid)
+extern "C" __attribute__((naked)) void WsUnsubStub() {
+    __asm__ volatile(
+        "pushal\n\t"
+        "pushl %edi\n\t"
+        "movl -8(%ebp), %eax\n\t"
+        "pushl (%eax)\n\t"
+        "calll WsKeepUnsub\n\t"
+        "addl $8, %esp\n\t"
+        "movb %al, g_wsTmp\n\t"
+        "popal\n\t"
+        "cmpb $0, g_wsTmp\n\t"
+        "jne 1f\n\t"
+        "movl -0x14(%ebp), %ebx\n\t"
+        "xorl %eax, %eax\n\t"
+        "jmpl *g_wsUnsubBack\n\t"
+        "1:\n\t"
+        "jmpl *g_wsUnsubKeep\n\t");
+}
+// replaces "push [ebx+4]; mov eax,[ebp-8]" at 0x3C6AA4 (ebx = item), the "removing unknown item" branch
+extern "C" __attribute__((naked)) void WsUnknownStub() {
+    __asm__ volatile(
+        "pushal\n\t"
+        "pushl %ebx\n\t"
+        "movl -8(%ebp), %eax\n\t"
+        "pushl (%eax)\n\t"
+        "calll WsKeepUnknown\n\t"
+        "addl $8, %esp\n\t"
+        "movb %al, g_wsTmp\n\t"
+        "popal\n\t"
+        "cmpb $0, g_wsTmp\n\t"
+        "jne 1f\n\t"
+        "pushl 4(%ebx)\n\t"
+        "movl -8(%ebp), %eax\n\t"
+        "jmpl *g_wsUnkBack\n\t"
+        "1:\n\t"
+        "movl -8(%ebp), %eax\n\t"           // (the loop's next item: inc edi; cmp edi,[eax+54h])
+        "jmpl *g_wsUnkKeep\n\t");
+}
+static void SetupWorkshopKeep() {
+    g_wsKeep = Cfg(L"workshop_keep_removed_items", 0);
+    if (g_wsKeep <= 0) return;
+    if (g_wsKeep > 2) g_wsKeep = 2;
+    BYTE* b = g_sc;
+    const DWORD lb = (DWORD)(uintptr_t)b;
+    static const BYTE kUnsub[] = { 0x8B, 0x5D, 0xEC, 0x33, 0xC0, 0x39, 0x1C, 0x86 };
+    static const BYTE kUnk[]   = { 0xFF, 0x73, 0x04, 0x8B, 0x45, 0xF8, 0xFF, 0x33, 0xFF, 0x30 };
+    static const BYTE kTest[]  = { 0x8B, 0x43, 0x3C, 0x89, 0x45, 0xE8, 0x83, 0xF8, 0x09 };
+    static const BYTE kDone[]  = { 0x55, 0x8B, 0xEC, 0x51, 0x57, 0x6A, 0x00, 0xFF, 0x75, 0x08, 0x8B, 0xC1 };
+    static const BYTE kKeepTo[] = { 0x8B, 0x5D, 0xF0, 0x8B, 0x75, 0xF8 };    // 0x3C67E4: mov ebx,[ebp-10h]; mov esi,[ebp-8]
+    static const BYTE kNext[]   = { 0x47, 0x3B, 0x78, 0x54 };                // 0x3C6B50: inc edi; cmp edi,[eax+54h]
+    bool ok = !memcmp(b + 0x3C6763, kUnsub, sizeof(kUnsub)) && !memcmp(b + 0x3C6AA4, kUnk, sizeof(kUnk)) &&
+              !memcmp(b + 0x3C69E4, kTest, sizeof(kTest)) && !memcmp(b + 0x70BF80, kDone, sizeof(kDone)) &&
+              !memcmp(b + 0x3C67E4, kKeepTo, sizeof(kKeepTo)) && !memcmp(b + 0x3C6B50, kNext, sizeof(kNext)) &&
+              b[0x3C67B2] == 0x68 && *(DWORD*)(b + 0x3C67B3) == lb + 0xE618C0 &&     // "...removing unsubscribed item %llu"
+              b[0x3C6AAE] == 0x68 && *(DWORD*)(b + 0x3C6AAF) == lb + 0xE619D8 &&     // "...removing unknown item %llu"
+              b[0x70BFF4] == 0x68 && *(DWORD*)(b + 0x70BFF5) == lb + 0xEDD084;       // "Unsubscribed from item %llu"
+    if (ok) ok = !lstrcmpA((const char*)(b + 0xE618C0), "[AppID %u] Detected workshop change : removing unsubscribed item %llu") &&
+                 !_strnicmp_ascii((const char*)(b + 0xE619D8), "[AppID %u] Detected workshop change : removing unknown item", 59);
+    if (!ok) { Log("workshop-keep: steamclient's Workshop sync differs - off"); return; }
+    InitializeCriticalSection(&g_wsLock);
+    g_wsUnsubBack = lb + 0x3C6768; g_wsUnsubKeep = lb + 0x3C67E4;
+    g_wsUnkBack = lb + 0x3C6AAA;   g_wsUnkKeep = lb + 0x3C6B50;
+    if (g_wsKeep >= 2 && !Hook(b + 0x70BF80, (void*)WsUnsubDone_Hook, (void**)&g_wsUnsubDoneOrig, "workshop-keep: unsubscribe done")) {
+        Log("workshop-keep: mode 2 needs the unsubscribe hook - using mode 1"); g_wsKeep = 1;
+    }
+    BYTE j5[5] = { 0xE9 }; *(int32_t*)(j5 + 1) = (int32_t)((BYTE*)&WsUnsubStub - (b + 0x3C6763 + 5));
+    BYTE j6[6] = { 0xE9, 0, 0, 0, 0, 0x90 }; *(int32_t*)(j6 + 1) = (int32_t)((BYTE*)&WsUnknownStub - (b + 0x3C6AA4 + 5));
+    if (!PatchBytes(b + 0x3C6763, kUnsub, j5, 5, "workshop-keep: unsubscribed items")) return;
+    if (!PatchBytes(b + 0x3C6AA4, kUnk, j6, 6, "workshop-keep: unknown items")) return;
+    FlushInstructionCache(GetCurrentProcess(), b + 0x3C6763, 5);
+    FlushInstructionCache(GetCurrentProcess(), b + 0x3C6AA4, 6);
+    Log("workshop-keep: ON (mode %d) - %s", g_wsKeep, g_wsKeep >= 2
+        ? "Workshop items that leave your subscriptions or are gone on the server stay on disk (unsubscribing through the client still removes)"
+        : "Workshop items Steam reports as deleted / banned / private stay on disk");
+}
+
+// ===========================================================================
 // -nofriendsui chat: Steam emoticons that the new chat can read
 // The VGui chat (friendsui.dll) turns ":name:" for emoticons you own into "ːnameː"
 // (U+02D0) and sends the message with IClientFriends::SendMsgToFriend, which goes out as
@@ -18058,6 +19747,7 @@ static void OnSteamclient(BYTE* base) {
     if (g_isSteam && g_adaptersOn) SetupRemotePlaySnapshot();
     if (g_isSteam && g_adaptersOn) SetupSteamWorkshopExtensions();
     if (g_isSteam && Cfg(L"private_betas", 1)) SetupPrivateBetas();
+    if (g_isSteam) SetupWorkshopKeep();
     if (g_isSteam && Cfg(L"chat_emoticons_new_chat", 1)) SetupChatEmoticons();
 #endif
     if (!g_isSteam && g_adaptersOn) SetupGameExtensions();
@@ -18237,6 +19927,80 @@ static bool NameIs(const UNICODE_STRING* u, const WCHAR* name) {
            CompareStringOrdinal(u->Buffer, n, name, n, TRUE) == CSTR_EQUAL;
 }
 
+// strip_steam_path: Steam puts its own folder at the front of its PATH when it starts
+// (steamclient's CSteamEngine, 2023 x86 6F1B70: "%s;%s"), and the games it starts inherit
+// that PATH. A game server set up through steam_api (SteamGameServer_Init) first loads
+// "steamclient64.dll" / "steamclient.dll" by bare name - Windows' normal DLL search: the
+// exe's folder, the system folders, the current folder, then PATH - and only when that
+// finds nothing does it use Steam's registry entry (ActiveProcess\SteamClientDll(64)), which
+// sc_ext points at steamclient(64)_ext.dll. Through PATH it finds Steam's own, unmodified 2023
+// steamclient, without the interface versions newer SDKs ask for (SteamClient021 and later),
+// and the server's Steam setup fails. Project Zomboid's hosted (co-op) server - a java.exe the
+// game starts - stops right after starting that way ("Server has stopped during launch
+// (NormalTermination)") on builds with a newer SDK. With the game listed, sc_ext takes Steam's
+// folder off the game's own PATH when it loads there, so what the game starts afterwards (and
+// a server it runs in its own process) falls through to the registry entry and gets sc_ext's
+// copy. Only that game's environment changes; Steam's and other programs' do not. A game with
+// its own steamclient in its folder still uses it (its folder comes before PATH).
+// strip_steam_path = exe names (space / comma separated), * = every game; empty = off.
+static bool ExeInList(const WCHAR* list, const WCHAR* exeBase) {
+    const WCHAR* p = list;
+    while (*p) {
+        while (*p == L' ' || *p == L',' || *p == L';' || *p == L'\t') p++;
+        const WCHAR* s = p; while (*p && *p != L' ' && *p != L',' && *p != L';' && *p != L'\t') p++;
+        int n = (int)(p - s);
+        if (n == 1 && *s == L'*') return true;
+        if (n && n == lstrlenW(exeBase) && CompareStringW(LOCALE_INVARIANT, NORM_IGNORECASE, s, n, exeBase, n) == CSTR_EQUAL)
+            return true;
+    }
+    return false;
+}
+static bool PathEntryIs(const WCHAR* e, int n, const WCHAR* dir, int dn) {   // dir: no trailing '\'
+    while (n && (e[0] == L' ' || e[0] == L'"')) { e++; n--; }
+    while (n && (e[n - 1] == L' ' || e[n - 1] == L'"' || e[n - 1] == L'\\' || e[n - 1] == L'/')) n--;
+    if (n != dn) return false;
+    for (int i = 0; i < n; i++) {
+        WCHAR a = e[i] == L'/' ? L'\\' : e[i], b = dir[i] == L'/' ? L'\\' : dir[i];
+        if (CompareStringW(LOCALE_INVARIANT, NORM_IGNORECASE, &a, 1, &b, 1) != CSTR_EQUAL) return false;
+    }
+    return true;
+}
+static void StripSteamFromPath() {
+    if (g_isSteam || g_isOverlay) return;
+    static WCHAR list[1024];
+    CfgStr(L"strip_steam_path", L"ProjectZomboid64.exe ProjectZomboid32.exe", list, 1024);
+    if (!list[0] || !ExeInList(list, g_exe)) return;
+    WCHAR dir[MAX_PATH]; lstrcpynW(dir, g_dir, MAX_PATH);
+    int dn = lstrlenW(dir);
+    while (dn && (dir[dn - 1] == L'\\' || dir[dn - 1] == L'/')) dir[--dn] = 0;
+    DWORD len = GetEnvironmentVariableW(L"PATH", nullptr, 0);
+    if (!len || !dn) { Log("strip-steam-path: %ls - no PATH to change", g_exe); return; }
+    HANDLE heap = GetProcessHeap();
+    WCHAR* cur = (WCHAR*)HeapAlloc(heap, 0, (len + 1) * sizeof(WCHAR));
+    WCHAR* out = (WCHAR*)HeapAlloc(heap, 0, (len + 1) * sizeof(WCHAR));
+    if (!cur || !out) { if (cur) HeapFree(heap, 0, cur); if (out) HeapFree(heap, 0, out); return; }
+    GetEnvironmentVariableW(L"PATH", cur, len + 1);
+    int removed = 0; WCHAR* o = out;
+    for (WCHAR* p = cur; *p; ) {
+        WCHAR* s = p; bool q = false;
+        while (*p && (q || *p != L';')) { if (*p == L'"') q = !q; p++; }
+        int n = (int)(p - s);
+        if (PathEntryIs(s, n, dir, dn)) removed++;
+        else if (n) {
+            if (o != out) *o++ = L';';
+            for (int i = 0; i < n; i++) *o++ = s[i];
+        }
+        if (*p == L';') p++;
+    }
+    *o = 0;
+    if (removed && SetEnvironmentVariableW(L"PATH", out))
+        Log("strip-steam-path: %ls - Steam's folder taken off PATH (%d entr%s), so a game server it sets up gets "
+            "steamclient through Steam's registry entry (sc_ext's copy)", g_exe, removed, removed == 1 ? "y" : "ies");
+    else if (!removed) Log("strip-steam-path: %ls - Steam's folder is not on PATH, nothing to change", g_exe);
+    else Log("strip-steam-path: %ls - PATH could not be changed (%lu)", g_exe, GetLastError());
+    HeapFree(heap, 0, cur); HeapFree(heap, 0, out);
+}
+
 #if !SC_X64
 static void WerTier0(BYTE* base);
 #endif
@@ -18246,6 +20010,7 @@ static VOID CALLBACK DllNotification(ULONG reason, const DLL_NOTIF_DATA* d, PVOI
     if (g_isOverlay) {   // overlay process: only the friendsui patch and the CEF command translation
         if (NameIs(d->BaseDllName, L"friendsui.dll")) { ArmFriendsInvisible((BYTE*)d->DllBase); ArmFriendsWebTips((BYTE*)d->DllBase); ArmFriendsSnooze((BYTE*)d->DllBase); }
         if (NameIs(d->BaseDllName, L"chromehtml.dll")) { OnChromeHtml((BYTE*)d->DllBase); EnableAll(); }
+        if (NameIs(d->BaseDllName, L"gameoverlayui.dll")) { ArmOverlayLinks((BYTE*)d->DllBase); EnableAll(); }
         return;
     }
 #endif
@@ -18260,6 +20025,7 @@ static VOID CALLBACK DllNotification(ULONG reason, const DLL_NOTIF_DATA* d, PVOI
     if (g_isSteam && NameIs(d->BaseDllName, L"chromehtml.dll")) { OnChromeHtml((BYTE*)d->DllBase); any = true; }
     if ((g_isSteam || g_isOverlay) && NameIs(d->BaseDllName, L"friendsui.dll")) { ArmFriendsInvisible((BYTE*)d->DllBase); ArmFriendsWebTips((BYTE*)d->DllBase); ArmFriendsSnooze((BYTE*)d->DllBase); }
     if (g_isSteam && NameIs(d->BaseDllName, L"serverbrowser.dll")) ArmJoinLogServerBrowser((BYTE*)d->DllBase);
+    if (g_isSteam && NameIs(d->BaseDllName, L"vgui2_s.dll")) ArmJumplistPlace((BYTE*)d->DllBase);
 #endif
     if (any) EnableAll();
 }
@@ -18492,6 +20258,7 @@ static void Init() {
             Log("config: sc_ext_override.ini present - its settings take precedence over sc_ext.ini");
     }
     if (!g_isSteam) StubRelaunchViaSteam();
+    StripSteamFromPath();   // games: Steam's folder off PATH (strip_steam_path)
     if (g_isSteam) AddVectoredExceptionHandler(0, CrashNotes);   // (last in line: Steam's own handlers see it first)
 
 #if !SC_X64
@@ -18504,7 +20271,8 @@ static void Init() {
         LONG st = reg ? reg(0, DllNotification, nullptr, &g_notifCookie) : -1;
         if (BYTE* fu = FindModule(L"friendsui.dll")) { ArmFriendsInvisible(fu); ArmFriendsWebTips(fu); ArmFriendsSnooze(fu); }
         if (BYTE* ch = FindModule(L"chromehtml.dll")) { OnChromeHtml(ch); EnableAll(); }
-        Log("overlay: waiting for friendsui.dll / chromehtml.dll (notification %s)", st == 0 ? "ok" : "FAILED");
+        if (BYTE* go = FindModule(L"gameoverlayui.dll")) { ArmOverlayLinks(go); EnableAll(); }
+        Log("overlay: waiting for friendsui.dll / chromehtml.dll / gameoverlayui.dll (notification %s)", st == 0 ? "ok" : "FAILED");
         return;
     }
 #endif
@@ -18530,10 +20298,16 @@ static void Init() {
 #if !SC_X64
     if (g_isSteam) SetupVguiFriendsInvisible();
     if (g_isSteam && !g_overlayInject && CefOverlayWanted()) g_overlayInject = true;
-    if (g_isSteam && g_overlayInject) Log("overlay: sc_ext goes into GameOverlayUI.exe (%s)",
-        (g_fuiInvisible && Cfg(L"overlay_friends_invisible", 1)) || (g_fuiSnooze && Cfg(L"overlay_friends_snooze", 1))
-            ? (CefOverlayWanted() ? "Friends status menu, CEF command numbers" : "Friends status menu")
-                                                              : "CEF command numbers");
+    // no_browser_external_links in the overlay (with -no-browser): sc_ext goes in
+    bool ovLinks = g_isSteam && g_noBrowser && Cfg(L"no_browser_external_links", 0) && Cfg(L"overlay_no_browser_external_links", 1);
+    if (ovLinks) g_overlayInject = true;
+    if (g_isSteam && g_overlayInject) {
+        bool fr = (g_fuiInvisible && Cfg(L"overlay_friends_invisible", 1)) || (g_fuiSnooze && Cfg(L"overlay_friends_snooze", 1));
+        bool cef = CefOverlayWanted();
+        Log("overlay: sc_ext goes into GameOverlayUI.exe (%s%s%s%s%s)", fr ? "Friends status menu" : "",
+            fr && cef ? ", " : "", cef ? "CEF command numbers" : "",
+            (fr || cef) && ovLinks ? ", " : "", ovLinks ? "web links to the default browser" : "");
+    }
 #endif
 
     // modules that are already mapped (game case: we are steamclient's import)

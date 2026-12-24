@@ -21,10 +21,17 @@ Options marked "NOT in the original client" add something no Valve client had; t
 - Workshop downloads: retired UGC details request bridged to Cloud.GetFileDetails (ugc_bridge=1)
 
 - Private betas: access-code branches show and download again (private_betas=1)
+- Workshop items removed on the server side kept on disk (workshop_keep_removed_items=0; 1 = items Steam reports as gone, 2 = also items that leave your subscriptions)
+
+- Game servers started by a game get sc_ext's steamclient, not Steam's own 2023 copy from PATH - Project Zomboid's hosted server (strip_steam_path=ProjectZomboid64.exe ProjectZomboid32.exe; new, untested)
 
 - SteamStub games, CS:GO and GTA V (Legacy and Enhanced): started with the original steamclient so they don't fail with "load error 3:0000065432" or, in CS:GO's Trusted Mode, "Failed to connect with local Steam Client process" (redirect_skip_steamstub=1, redirect_exclude=csgo.exe PlayGTAV.exe GTA5.exe GTA5_BE.exe GTA5_Enhanced.exe GTA5_Enhanced_BE.exe)
 
 - Newer steamwebhelper (CEF 126): message numbers translated for the 2023 client, in Steam and the overlay (cef_command_map=1, overlay_cef_command_map=1)
+
+- A new web view's first page (the install EULA, the first Store page) sent again when the browser does not answer (html_first_load_retry=1, a fix)
+- Pages opened with POST data (the install EULA) posted by a form instead, so newer webhelpers load them (html_post_fix=1, a fix - being tested)
+- The install EULA without the store's header and menu bar (html_eula_hide_store_header=0)
 
 **Startup switches**
 
@@ -33,6 +40,8 @@ Options marked "NOT in the original client" add something no Valve client had; t
 - -oldbigpicture: the old tenfoot Big Picture (old_bigpicture=1)
 
 - -no-browser: the native "browser disabled" page; the webhelper is stopped once Steam is up; games' in-game browsers per AppID (no_browser=0, no_browser_webhelper_delay=5, no_browser_game_browser_default=init and _override_null/_init/_webhelper; being tested)
+
+- -no-browser: pages that would open in Steam's browser open in the default web browser instead (no_browser_external_links=0, not in any client); in the in-game overlay too (overlay_no_browser_external_links=1; new, untested)
 
 - Universe label in the title bar, e.g. "Steam [Internal]" (universe_label=, off)
 
@@ -49,6 +58,8 @@ Options marked "NOT in the original client" add something no Valve client had; t
 - Library tab menu with the library filters, as 2020 (vgui_library_tab_filters=1)
 - Small Mode filter menu: Tools (vgui_smallmode_tools_filter=0) and Downloads (vgui_smallmode_downloads_filter=0) - NOT in the original client
 - Large Mode's selection kept across Small Mode (vgui_library_keep_selection=1): 2020's main window kept its games page, and its selection, behind Small Mode. sc_ext notes the selected game as Small Mode opens (the main window's ShowSmallMode) and selects it again once the main window has left Small Mode (its Activate - every way back), if the list no longer has it selected; it waits up to 5 seconds for the row. Details and List views; the Grid view has no list selection. Log: "Small Mode - <appid> was selected in Large Mode ...", "Large Mode again - <appid> selected again (the list had <appid>)" / "... still selected".
+- A game's picture on the Downloads page opens that game in the library (Details view, the game selected), as 2020 did: the row's click goes to steam://nav/library/details/\<appid>, 2020's address for it, which 2023's navigator no longer knows (it only opened the library as it was); sc_ext's library takes it as games/details/\<appid>. Log: "vgui-library: library/details/\<appid> -> games/details/\<appid>". An app the current filter leaves out (a tool such as Steamworks Common Redistributables, software, a video, a soundtrack, a hidden game) first switches the library to the first of its filters that shows it - Games, Software, Tools, Videos, Music, Hidden - as picking it from the filter menu would (a search in the box is cleared). Log: "vgui-library: \<appid> is not in the current filter (...) - switched to Tools (0x20)".
+- The games list complete on first opening (vgui_library_filter_sync=1, a fix): the games pages filter through the navigator's filter (CAppFilter), which keeps the set of apps that pass it and decides from that set alone. The set is built when a filter is chosen and has to be told about app changes afterwards (licences, app info - change kinds 843h); Small Mode's page does that for its own filter and 2020's games pages did it for the navigator's, but 2023's navigator does not. So a library opened while Steam was still loading its apps (Store first, then Library) kept the set of that moment: the list was short or empty until another filter was chosen. The library page now subscribes to the client's app changes, hands them to the filter on every think, and fills the lists again when a game came into or went out of the set (the Grid view looks at the filter every second anyway). Log: "the navigator's filter follows the client's app changes", then "app changes - N game(s) now pass the filter, M no longer (lists filled again)".
 
 - App icons the client could not fetch are filled in and kept on disk (vgui_app_icon_fallback=1, vgui_app_icon_cache=1)
 
@@ -86,6 +97,8 @@ Options marked "NOT in the original client" add something no Valve client had; t
 
 - Voice page and the classic In-Game page (vgui_settings_voice=1, vgui_settings_classic_ingame=1)
 
+- Settings > Library left out (vgui_settings_hide_library=0, not in any client): its settings are the CEF library's
+
 - DPI scaling checkbox on Windows 7 (dpi_scaling_option_win7=1)
 
 **VGui menus (with -vgui)**
@@ -113,6 +126,12 @@ Options marked "NOT in the original client" add something no Valve client had; t
 - End-of-support banner counts below 0 (vgui_eol_countdown_negative=0)
 
 - Snooze as a status you can pick, after Away, in the VGui Friends menus and the overlay (vgui_friends_snooze=0, overlay_friends_snooze=1)
+
+- Taskbar list choices: Snooze, Looking to Play, Looking to Trade, Busy; Console optional; recent games on/off and count (vgui_jumplist_options=0)
+
+- Steam Replay (the newer client's "Year in Review" entry) at the end of the \<profile name> menu (vgui_profile_year_in_review=0)
+
+- Personal Calendar in the Store menu, between Wishlist and Points Shop (vgui_store_personal_calendar=0)
 
 - Crashes to Windows Error Reporting (crash_wer=0)
 
@@ -190,6 +209,14 @@ init      - it gets the interface, with Init() returning false (what the SDK let
 
 webhelper - it is not changed: when it asks for a browser, steamclient starts a webhelper for it (only Steam's own webhelper stays stopped). no_browser_game_browser_default (init) is the action for every game, unless its AppID is in no_browser_game_browser_override_null, _override_init or _override_webhelper (comma separated AppIDs; if one is in more than one list, null wins over init, init over webhelper). The shipped sc_ext.ini already lists the games found so far: 231430 Company of Heroes 2 in _override_null (it only runs with null) and 246620 Plague Inc: Evolved in _override_init (it only runs with init). Plague Inc never uses the in-game browser itself; it is a Unity game whose Steamworks.NET wrapper (com.rlabrecque.steamworks.net.dll) fetches every Steam interface in CSteamAPIContext.Init() and returns false if any is missing - GetISteamHTMLSurface included - so with null SteamAPI.Init() fails ("[Steamworks.NET] Failed to initialize CSteamAPIContext") and the game is left without Steam ("LOAD: Unable to load as steam handler is null"). With init the interface exists and its Init() is never called. Other games built on Steamworks.NET (common in Unity games) need init the same way - one more reason init is the default; Plague Inc stays listed in _override_init so it keeps working if the default is changed. How it works: steam.exe tells the games that its webhelper is stopped (a named mutex, Local\sc_ext_no_browser_games); in a game, sc_ext reads the game's AppID (SteamAppId, set by Steam) and the settings, and changes what the game gets when it asks for ISteamHTMLSurface. A game that loads Steam's original steamclient (SteamStub games - no sc_ext in them) is never changed and gets its browser when it asks.
 
+Default web browser instead (no_browser_external_links, off by default; not in any client): with -no-browser, a page that would open in Steam's browser - the main window's Store / Community / profile pages, web pop-ups, links routed into Steam - opens in the system's default web browser, the way steam://openurl_external/ does (vgui::system()->ShellExecute("open_external", url)). The main window then stays on the page it was on: when the address was for its web page (the navigator's web control, +24Ch), the page shown before is shown again a moment later, once the client has finished the switch (the navigator's page switches - GetPage - are noted for that). A web pop-up window still opens, with the "browser disabled" page. Every web view in SteamUI is a vgui::HTML panel and loads its address through one function (82ACB0, which sc_ext already hooks for the tab highlight), so this covers them all. Web views also load pages by themselves (at startup, background panels), so only a load that follows your own click or key press in Steam goes out: a Steam window in the foreground, input in the last 1.5 s, one address per click, not the same address twice within 5 s. POST requests (form data) and Steam's internal pages stay in Steam. Log: "no-browser: <address> - opened in the default web browser" (the address without its query part), and "no-browser: the main window stays on its page (...)".
+
+In the in-game overlay too (overlay_no_browser_external_links, on whenever no_browser_external_links is on; new, untested): with -no-browser sc_ext turns the browser off in steam.exe only and stops the webhelper, so the overlay (GameOverlayUI.exe - gameoverlayui.dll, with its own statically linked copy of the VGui web code) still opens web windows that stay empty. With the option on, steam.exe loads sc_ext into the overlay, and there:
+- a game's web page (ActivateGameOverlayToWebPage; gameoverlayui 87500, address + modal flag) opens in the default web browser and the call is skipped, so the overlay is not brought up for it;
+- links opened inside the overlay - a link in a Friends chat, community / profile links, steam://openurl/ and steam://url/ addresses (CBasePanel::ShellExecuteHook 8B8D0, which hands them to the web window factory 83450 at 8C42B / 8C63C / 8C6F6) - open in the default web browser, and the factory returns no window (those three call sites already allow for that), so no empty overlay window is left.
+
+The rules are the main window's: http/https only, steamloopback.host stays, input in the last 1.5 s, one address per input, not the same address twice within 5 s; there is no foreground check (the game's window is in front while the overlay is up). The page is opened with ShellExecute ("open") on a separate thread, so the game is not held up; a game in exclusive fullscreen may minimise when the browser comes to the front. The overlay knows -no-browser is on from the mutex steam.exe already publishes for games' in-game browsers, from no_browser=1 in sc_ext.ini, or from its own "browser disabled" state. Not changed: the overlay's store pages (ActivateGameOverlayToStore - the overlay is brought up before the page opens, so it would be left open with nothing new), in-game purchase confirmations (MicroTxn - the game waits for the overlay's answer), and the overlay's Web Browser button. Log (the overlay's log lines): "overlay-links: <address> - a game's web page / a link in the overlay, opened in the default web browser", "overlay-links: the browser is off (...)"; "overlay-links: gameoverlayui.dll differs ..." if the build is not the July 2023 one.
+
 Log lines (sc_ext.log) show how far arming got:
 
 ```
@@ -253,6 +280,27 @@ universe_label=             (empty / off: title untouched)
 (1-4 also work, mapping to Public/Beta/Internal/Dev.) -internaltitle on Steam's command line / force_args is a shortcut for universe_label=internal.
 
 Log lines (sc_ext.log): "universe-label: requested ..." then "universe-label: ON - title bar forced to [\<name>]". A "byte mismatch" / "incomplete patch" line instead means a different SteamUI build and nothing (or only part) was changed.
+
+## WORKSHOP: ITEMS REMOVED ON THE SERVER KEPT
+
+*workshop_keep_removed_items, 0 by default (off; NOT in any client)*
+
+The client's Workshop sync (steamclient.dll, run per game) drops an installed Workshop item - and its folder under steamapps\workshop\content\\<appid> is then deleted - in two cases that a server-side removal sets off (each is written to logs\workshop_log.txt):
+
+1. the item is no longer in your subscription list from the server ("Detected workshop change : removing unsubscribed item \<id>"). An item deleted or banned on the server leaves your subscriptions - but so does an item you unsubscribe from on the Workshop web page; the client cannot tell the two apart.
+2. its details come back as FileNotFound (9), AccessDenied (15) or NoMatch (42): deleted, banned or made private ("removing unknown item \<id>").
+
+```
+0  off - as Steam does
+1  keep the items Steam reports as gone: case 2 always, and case 1 when the item's last
+   details already said gone. An item can still be deleted through case 1 if it leaves your
+   subscriptions before Steam has reported it gone.
+2  also keep any item that leaves your subscriptions (case 1), unless it was unsubscribed
+   through the client or a game (UnsubscribeItem) - that still deletes it as usual. Items
+   unsubscribed on the Workshop web page are kept too; delete their folders yourself.
+```
+
+A kept item stays as it was - installed, listed in steamapps\workshop\appworkshop_\<appid>.acf - and is not downloaded again (there is nothing left on the server to download). Games that only load the items you are subscribed to may no longer load it, but its files stay. Log: "workshop-keep: ON (mode n)", then once per item "workshop-keep: [AppID n] item \<id> - gone on the server (result 9), kept (files stay)" / "- left your subscriptions (not through the client), kept", or "- unsubscribed through the client, removed as usual".
 
 ## PRIVATE BETAS
 
@@ -321,6 +369,39 @@ Only the July 2023 friendsui.dll and SteamUI.dll are patched (checked byte for b
 
 Log: "vgui-friends-snooze: ON ..." once for the main window menu and once when the Friends UI module loads; "vgui-friends-snooze: main window menu file - Snooze added after Friends > Away"; "vgui-friends-snooze: ... SetPersonaState(4)" when you pick it.
 
+## TASKBAR LIST: MORE CHOICES
+
+*vgui_jumplist_options, off by default; NOT in the original client (Busy was there in older ones). Its first name, vgui_jumplist_statuses, still works.*
+
+What the Steam taskbar button's list (jump list) shows is set in Settings > Interface > Set Taskbar Preferences. With vgui_jumplist_options=1 that dialog offers more:
+
+- **Statuses:** Snooze, Looking to Play, Looking to Trade and Busy, in the Friends menu's order (Online, Away, Snooze, Play, Trade, Busy, Invisible, Offline), with the check mark on your current status as for the others. The items open steam://friends/status/snooze, /play, /trade and /busy; the 2023 friends module (-nofriendsui) handles busy itself, sc_ext adds snooze, play and trade (SetPersonaState 4, 6, 5). This also makes the main window's Friends > Looking to Play / Looking to Trade work, which 2023 no longer handled.
+- **Console:** the client adds Console whenever the console is enabled, with no setting; now it has a box, between SteamVR and Exit Steam.
+- **Recent games:** a box to show or leave out the "Recent" games, and how many (1-31; the client's own count is 5, from @OSJumpListMRUSize).
+- **The limits are Windows', not Steam's.** The client adds every item you tick. Windows shows only so many tasks (16 is the figure known from Windows 7; fewer if the screen is not tall enough), and only as many recent games as its "recent items" setting allows (JumpListItems_Maximum; 10-13 by default depending on the Windows version). The dialog says so in a note above its lower divider; its wording is jumplist_limit_note in [locale].
+
+How: the dialog's layout file is not changed on disk - as the client applies it, sc_ext adds the missing check boxes, the Console box (also to the "place" layout's list), the recent games row and the note, and moves the rest down. The destinations are stacked by the file's own layout { place ... } block, which vgui2_s.dll reads from its own copy of the file; there the block's y moves down with the status rows and ShowConsole goes into its list before ShowExit. Skins with the older layout (ShowBusyStatus) work too. The choices are saved with the client's own taskbar settings ("JumplistSettings"), in bits the client does not use (0x100000 Snooze, 0x200000 Play, 0x400000 Trade, 0x800000 Busy, 0x1000000 Console off, 0x2000000 recent games off, 0x7C000000 the count). Only the July 2023 SteamUI.dll is patched (checked byte for byte).
+
+Log: "vgui-jumplist: ON ..." and one line each for Console and recent games at startup; "vgui-jumplist: Set Taskbar Preferences - ..." the first time the dialog opens; "vgui-friends: steam://friends/status/... - SetPersonaState(n)" when a new status item is used.
+
+## TASKBAR LIST: GAME ICONS
+
+*jumplist_game_icons, on by default (a fix)*
+
+The client points each recent game in the taskbar list at steam\games\<clienticon>.ico. It only downloads that file when it makes a desktop shortcut, so many games had no icon in the list (the library uses other pictures). sc_ext downloads a missing one (images/apps/<appid>/<clienticon>.ico, asked for on the same hosts as the app icon fallback, newer ones first). A game without one - or whose .ico no host has - gets its library icon (common/icon, a .jpg; the app icon fallback's copy in appcache\sc_ext_icons when there is one) converted to steam\games\sc_ext_<appid>.ico. When a download is done the list is rebuilt, so the icon appears within a moment; each game is tried once per session. Log: "jumplist-icons: app <id> - icon fetched (...)" or "- no icon found (...)".
+
+## PROFILE MENU: STEAM REPLAY
+
+*vgui_profile_year_in_review, off by default (NOT in any VGui client)*
+
+The newer client's profile menu (its supernav "Profile Supernav", #Menu_Profile_Root) ends with #Menu_YearInReview after Inventory, with the URL list's entry YearInReview, and shows it when it shows Groups...Inventory. With vgui_profile_year_in_review=1 the 2023 main window's \<profile name> menu gets the same item, last, after Inventory, and only when the client shows Groups...Inventory (the same test). The text is the newer client's own, in the client's language (English "Steam Replay", Polish "Podsumowanie roku na Steam", ...); [locale] profile_year_in_review replaces it. The 2023 public/url_list.txt has no YearInReview, so the newer client's entry - url "%store%/yearinreview", method "internal", filter "store" - is added to the list as the client reads the file (in memory; the file is not changed, and an entry the file has of its own is left as it is). The item opens it in the main window like the menu's other pages (web/url/YearInReview). Log: "year-in-review: YearInReview (%store%/yearinreview) added to the URL list", "year-in-review: ON - Steam Replay in the profile menu".
+
+## STORE MENU: PERSONAL CALENDAR
+
+*vgui_store_personal_calendar, off by default (NOT in any VGui client)*
+
+The newer client's Store menu (its "Store Supernav") has #Menu_PersonalCalendar between Wishlist and Points Shop, always shown, with the URL list's entry StorePersonalCalendar. With vgui_store_personal_calendar=1 the 2023 main window's Store menu gets the same item in the same place. The text is the newer client's own, in the client's language (English "Personal Calendar", Polish "Osobisty kalendarz", ...); [locale] store_personal_calendar replaces it. As with Steam Replay, the 2023 public/url_list.txt has no StorePersonalCalendar, so the newer client's entry - url "%store%/personalcalendar/", method "internal", filter "store" - is added to the list in memory as the client reads the file (an entry the file has of its own is left as it is). The item opens it in the main window (web/url/StorePersonalCalendar). Log: "personal-calendar: StorePersonalCalendar (%store%/personalcalendar/) added to the URL list", "personal-calendar: ON - Personal Calendar in the Store menu".
+
 ## VGUI FRIENDS: NO WEB POP-UPS
 
 *vgui_friends_hide_web_popups, off by default; NOT in the original client*
@@ -357,6 +438,8 @@ In-Game      right after the 2023 In-Game page, which stays; both are titled In-
 ```
 
 Both pages save on OK, like the rest of the dialog. Off: vgui_settings_voice=0 / vgui_settings_classic_ingame=0. Log: "vgui-settings: ..." lines.
+
+Library page (vgui_settings_hide_library, off by default; not in any client): the 2023 dialog's "Library" page (#Steam_Library) holds the CEF library's settings - display size, low bandwidth and low performance modes, community content, game icons in the left column - which the VGui library does not use. With vgui_settings_hide_library=1 the dialog's add-page helper skips it, so it is not in the list (or the sheet); the page itself still exists, hidden, and the dialog keeps and saves its values as before. Log: "vgui-settings: the Library page (CEF library settings) left out".
 
 ## VIEW > SOUNDTRACKS
 
@@ -528,6 +611,10 @@ system_report_submitting while it is uploaded
 system_report_submit / system_report_copy / system_report_close   the buttons
 system_report_failed     the report could not be made (sc_ext's own English text)
 system_report_submitted / system_report_submit_failed   the upload result
+profile_year_in_review   the profile menu's Steam Replay item (vgui_profile_year_in_review);
+                         default: the newer client's text in the client's language
+store_personal_calendar  the Store menu's Personal Calendar item (vgui_store_personal_calendar);
+                         default: the newer client's text in the client's language
 ```
 
 New sc_ext text will get its key here and in sc_ext.ini as it is added.
@@ -537,6 +624,50 @@ New sc_ext text will get its key here and in sc_ext.ini as it is added.
 *log_join_game, on for now - log only*
 
 The Game Info dialog's Join Game button and the friends list's Join Game both end in the server browser's CDialogGameInfo::OnConnect. sc_ext logs what that dialog knows when it is pressed (friend, server address, whether the server answered, appid, game folder, players, whether a password is needed - never the password itself) and every step it takes: the friend's rich-presence join (IClientFriends::NotifyRichPresenceJoinRequested), the game-server path (ConnectToServer -> IRunGameEngine::IsRunning / RunEngine, with the command line and its result: ok / mod not installed / app not found / not initialised) and NotifyGameServerChangeRequested for a game that is already running. Also logged: which way OnConnect will go for a friend (persona flags - flag 2 = in a joinable game -, the game the friend plays and their rich-presence "connect" value, masked like the command line: with all three it joins through rich presence, else through the server), and the dialog's questions to the server: each RequestInfo (it cancels the query still out, so every press of Join Game while the server has not answered starts the wait again), the answer with how long it took (ping, players, map), or that no answer came. Nothing is changed. Log: "join: ..." lines. 0 = not logged.
+
+## A NEW WEB VIEW'S FIRST PAGE
+
+*html_first_load_retry, on by default (a fix - being tested)*
+
+A web view (vgui::HTML) asks the webhelper for its browser when it is made. An address it is given before that browser exists is kept, and sent when the browser reports it is ready. Pages that load in a brand-new web view go that way: the install wizard's EULA page (Install - \<game>, the black box) and the main window's first Store page when Store is the start page (black, no address in the address bar); later pages, sent to a browser that is already there, load fine. sc_ext notes the address sent from "browser ready"; if the browser reports nothing for it within 2 seconds (no request started, no request finished - an address change alone does not count: a new browser first reports its blank start page, and that was all the main window's first Store page got), it is sent again the client's own way (HTML::PostURL), up to 3 times. A web view that goes away is forgotten. Log: "html-load: browser ready, kept address sent: \<url>", then "... - request started after \<n> ms" when the page answers, or "... - no answer from the browser in 2 s, sent again (\<n>)". If the page still stays black, those lines show what happened. 0 = as before.
+
+html_load_log (off by default, diagnostics) logs the first 80 web view events: every address a web view is sent (with its browser handle - -1 means no browser yet - and the SteamUI code that sent it), "browser ready" with the address kept for it, and each request started / address changed / request finished. Lines start with "html-diag:".
+
+## PAGES OPENED WITH POST DATA (THE INSTALL EULA)
+
+*html_post_fix, on by default (1; a fix - being tested)*
+
+The install wizard's EULA page (Install - \<game>) opens its address with the client's language, country and "client=1" as POST data (l=...&cc=...&client=1). With the newer webhelper it stayed a black box: newer CEF refuses to start a POST in a browser whose page is not already on that site (a new browser is on about:blank) and ends the page's renderer, so nothing is drawn. Sending it as a GET loads, but the store then answers with its full page (menu bar, wishlist, ...), not the bare EULA.
+
+```
+1 (default)  the address becomes a small data: page with a form holding the same fields,
+             which posts itself at once - the store gets the POST the client meant and
+             answers with the bare EULA, as before
+2            the data goes after a '?' in the address (a GET), as the main window's own
+             pages do - loads, with the store's full page around the EULA
+0            as before (black with the newer webhelper)
+```
+
+http/https addresses only. html_post_as_get=0 (the setting's first name) still turns it off. Log: "html-post: \<url> - POST sent through a form (data: page)" or "... - POST data sent as the query instead".
+
+## INSTALL EULA: THE STORE'S HEADER HIDDEN
+
+*html_eula_hide_store_header, off by default (NOT in any client)*
+
+The install wizard's EULA page (Install - \<game>, store.steampowered.com/eula/...) now comes with the store's own header and menu bar (its narrow-window layout: "Menu", wishlist) above the agreement - the store sends it the same way whatever the request or user agent (tested with the client's POST and a 2023-style user agent). The newer client does not use this page any more (it shows the agreement's text itself). With html_eula_hide_store_header=1 the web views that are given such an address are noted, and each time their page reports a new address or finishes loading a small style sheet is put into it (the client's own HTML::RunJavascript) that hides the store's header, menu bar and footer; the agreement and its language picker stay, fitted to the dialog (no space left for the hidden menu, no fixed store width - the text wraps instead of running off to the right). Nothing else is changed, and other pages are left alone.
+
+html_eula_hide_css replaces the list of what is hidden (CSS selectors, comma-separated), in case the store renames its parts. Empty uses sc_ext's list:
+
+```
+[data-featuretarget="store-menu-v7"], .StoreMenuLoadingPlaceholder, #responsive_store_nav_ctn,
+#responsive_store_nav_overlay, #responsive_store_search_overlay, [data-cart-banner-spot],
+.responsive_local_menu_tab, .responsive_page_menu_ctn, #global_header, .responsive_header,
+#store_header, #footer, #footer_spacer, .responsive_footer
+```
+
+(Taken from the store's EULA page as served in December 2026: its menu bar is the v7 store menu, drawn by the store's script into the "store-menu-v7" placeholder; the rest are the page's other navigation parts, and the older header/footer names in case they come back.)
+
+Log: "html-eula: ON - ...", "html-eula: \<url> - the store header will be hidden on this page", "html-eula: store header hidden (address changed / page loaded)".
 
 ## VGUI DOWNLOADS PAGE
 
@@ -731,6 +862,10 @@ Games wrapped in Valve's SteamStub DRM (e.g. Wolfenstein: Youngblood, many id Te
 - redirect_exclude=\<exe names> forces the same for specific exes (e.g. a launcher whose game lives in another folder). Default: csgo.exe PlayGTAV.exe GTA5.exe GTA5_BE.exe GTA5_Enhanced.exe GTA5_Enhanced_BE.exe. GTA V (Legacy and Enhanced) with BattlEye: BattlEye blocks the _ext steamclient, a modified copy without Valve's signature ("Blocked loading of file: ...\\steamclient64_ext.dll"), and the game then asks for activation; its launcher (PlayGTAV.exe), the BattlEye launchers (GTA5_BE.exe, GTA5_Enhanced_BE.exe) and the games (GTA5.exe, GTA5_Enhanced.exe) get the original, signed steamclient instead. CS:GO (AppID 4465480) starts in Trusted Mode, which only lets Valve-signed DLLs into the game; the _ext steamclient is a modified copy without Valve's signature, so with it CS:GO stops at start-up with "FATAL ERROR: Failed to connect with local Steam Client process!". With the original, signed steamclient it starts in Trusted Mode as usual (-insecure would also start it, but turns Trusted Mode and VAC off). The game then runs without sc_ext's game-side features, which it does not need.
 
 Caveat: a non-SteamStub game started WHILE a bypassed one is running also gets the original steamclient (no adapters) for that session. Log: every launch gets one line - "redirect: \<exe> is SteamStub-wrapped - launching with the original steamclient", "... starts from a folder with SteamStub-wrapped ...", "redirect: launch \<exe> - not SteamStub-wrapped, keeps the _ext steamclient", or "could not read the exe (error N)" - and later "redirect: last bypassed game exited". No line at all for a game launch means the launch was not seen; send the log.
+
+**Game servers and Steam's PATH entry (strip_steam_path; new, untested).** Steam puts its own folder at the front of its PATH when it starts (steamclient's CSteamEngine, 2023 x86 6F1B70, "%s;%s"), and every game it starts inherits that PATH. A game server set up through steam_api (SteamGameServer_Init) first loads steamclient64.dll / steamclient.dll by bare name - Windows' normal DLL search: the exe's folder, the system folders, the current folder, then PATH - and only if that finds nothing does it use Steam's registry entry (ActiveProcess\SteamClientDll64), which sc_ext points at steamclient64_ext.dll. So such a server finds Steam's own unmodified 2023 steamclient through PATH and gets no adapters; when its SDK asks for an interface the 2023 client lacks (SteamClient021 and later), its Steam setup fails. Project Zomboid's hosted (co-op) server - a java.exe the game starts from the game folder - stops two seconds in that way: GameServer calls SteamGameServer.Init after the mod scan and, when it returns false, shuts down without a message; the game reports "Server has stopped during launch (NormalTermination)". The dedicated server is not affected (it ships its own current steamclient64.dll, found in its folder before PATH), nor is current Steam (its steamclient has the new interfaces).
+
+With a game listed in strip_steam_path, sc_ext takes Steam's folder off that game's own PATH as it loads there (entries compared without quotes or a trailing backslash, case-insensitively). What the game starts afterwards inherits that PATH, so the hosted server finds no steamclient on the way, falls through to the registry entry and loads sc_ext's copy (its "sc_ext loaded" line then shows up in sc_ext.log, from java.exe); a server the game runs in its own process does the same. Only the listed game's environment changes - not Steam's, not other programs'. A game with its own steamclient in its folder still uses that one. Default: ProjectZomboid64.exe ProjectZomboid32.exe; * = every game; empty = off. Log: "strip-steam-path: \<exe> - Steam's folder taken off PATH (n entries) ..." or "... is not on PATH, nothing to change".
 
 ## LIBRARY ART
 
