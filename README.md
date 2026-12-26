@@ -33,7 +33,7 @@ The non-React Login dialog doesn't function, and for the time being, it is left 
 
 4. Download the latest sc_ext_package.zip from the Releases in this repo, and extract its steam_root contents into the folder where you installed the 2023-07-10 Steam client, overriding all of the contents of the folder
 
-5. Download the latest Win32 and x64 versions of libzstd.dll from https://github.com/meta/zstd/releases and place it in the folder.
+5. Download the latest Win32 and x64 versions of libzstd.dll from https://github.com/meta/zstd/releases and place it the 32-bit version as-is in the folder, and rename the 64-bit version to libzstd64.dll and place it in the folder as well.
 
 Note: Versions other than 1.5.7 were not tested. If downloads fail with newer versions, create an issue for it.
 
