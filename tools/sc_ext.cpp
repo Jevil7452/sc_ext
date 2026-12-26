@@ -46,6 +46,9 @@ struct Target { DWORD rva; int pat[16]; int n; };
 static const Target T_CreateInterface = { 0xB8AAB0, {0x4C,0x8B,0x0D,-1,-1,-1,-1,0x4C,0x8B,0xD2,0x4C,0x8B,0xD9,0x4D,0x85,0xC9}, 16 };
 static const Target T_Resolve         = { 0x615140, {0x89,0x4C,0x24,0x08,0x53,0x55,0x57,0x41,0x55,0x41,0x57,0x48,0x83,0xEC,0x50,0x49}, 16 };
 static const DWORD  RVA_InterfaceRegHead = 0x14CB450; // InterfaceReg::s_pInterfaceRegs
+static const Target T_Unpack          = { 0xB9A1D0, {0x48,0x89,0x5C,0x24,0x18,0x55,0x56,0x57,0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57}, 16 };
+static const DWORD  RVA_EnsureCapacity = 0xB835A0; // void CUtlBuffer::EnsureCapacity(int)
+static const DWORD  RVA_SeekPut        = 0xB85990; // void CUtlBuffer::SeekPut(int type, int offset)
 #else
 static const Target T_CreateInterface = { 0xA0F830, {0x55,0x8B,0xEC,0x56,0x8B,0x35,-1,-1,-1,-1,0x57,0x85,0xF6,0x74,0x38,0x8B}, 16 };
 static const Target T_Resolve         = { 0x51FA00, {0x55,0x8B,0xEC,0x83,0xEC,0x1C,0x53,0x56,0x57}, 9 };
@@ -455,11 +458,20 @@ static bool __cdecl FreeLastCallback_Hook(int hPipe) {
 }
 
 // ===========================================================================
-// VSZa (zstd) depot chunks (x86 steam.exe only)
+// VSZa (zstd) depot chunks - steam.exe's downloads (x86), and the downloads a game server
+// does itself through its own steamclient (x86 or x64 - e.g. a hosted Project Zomboid
+// server fetching Workshop items). Needs libzstd.dll (32-bit) / libzstd64.dll (64-bit).
 // ===========================================================================
-#if !SC_X64
 enum { kUnpackOK = 1, kUnpackTooBig = 0x19, kUnpackCorrupt = 0x35 };
+#if SC_X64
+static const int kBufBase = 0x08, kBufPut = 0x1C, kSeekCurrent = 1;    // CUtlBuffer: m_Memory.m_pMemory, m_Put
+static const WCHAR kZstdDll[] = L"libzstd64.dll";
+static const WORD  kZstdMachine = 0x8664;
+#else
 static const int kBufBase = 0x04, kBufPut = 0x14, kSeekCurrent = 1;
+static const WCHAR kZstdDll[] = L"libzstd.dll";
+static const WORD  kZstdMachine = 0x14C;
+#endif
 
 using Unpack_t          = int (__cdecl*)(const uint8_t*, uint32_t, void*, uint32_t);
 using EnsureCapacity_t  = void (__thiscall*)(void*, int);
@@ -478,28 +490,28 @@ static ZSTD_getErrorName_t g_ZSTD_getErrorName;
 static RtlComputeCrc32_t   g_RtlComputeCrc32;
 static INIT_ONCE           g_zstdOnce = INIT_ONCE_STATIC_INIT;
 
-// why libzstd.dll could not be used (for the warning): 0 fine, 1 not there, 2 a 64-bit build,
+// why libzstd(64).dll could not be used (for the warning): 0 fine, 1 not there, 2 the other bitness,
 // 3 LoadLibrary failed (g_zstdErr), 4 not a libzstd (no ZSTD_decompress / ZSTD_isError)
 static int   g_zstdState;
 static DWORD g_zstdErr;
 static BOOL CALLBACK LoadZstdOnce(PINIT_ONCE, PVOID, PVOID*) {
     // Loaded on the warning thread at startup, or lazily (first zstd chunk) - never under the loader lock.
     WCHAR path[MAX_PATH];
-    lstrcpyW(path, g_dir); lstrcatW(path, L"libzstd.dll");
+    lstrcpyW(path, g_dir); lstrcatW(path, kZstdDll);
     if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) {
         g_zstdState = 1; g_zstdErr = GetLastError();
         Log("zstd: %ls is not there (%lu) - zstd-compressed downloads will not finish", path, g_zstdErr);
         return TRUE;
     }
     HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (f != INVALID_HANDLE_VALUE) {                                  // the PE header's machine: 8664h is a 64-bit build
+    if (f != INVALID_HANDLE_VALUE) {                                  // the PE header's machine: 14Ch 32-bit, 8664h 64-bit
         BYTE hdr[0x200]; DWORD got = 0;
         if (ReadFile(f, hdr, sizeof(hdr), &got, nullptr) && got >= 0x40 && hdr[0] == 'M' && hdr[1] == 'Z') {
             DWORD pe = *(DWORD*)(hdr + 0x3C);
-            if (pe + 6 <= got && !memcmp(hdr + pe, "PE\0\0", 4) && *(WORD*)(hdr + pe + 4) == 0x8664) {
+            if (pe + 6 <= got && !memcmp(hdr + pe, "PE\0\0", 4) && *(WORD*)(hdr + pe + 4) != kZstdMachine) {
                 CloseHandle(f);
                 g_zstdState = 2;
-                Log("zstd: %ls is a 64-bit build - the 32-bit one is needed", path);
+                Log("zstd: %ls is a %s build - the %s one is needed", path, SC_X64 ? "32-bit" : "64-bit", SC_X64 ? "64-bit" : "32-bit");
                 return TRUE;
             }
         }
@@ -511,7 +523,7 @@ static BOOL CALLBACK LoadZstdOnce(PINIT_ONCE, PVOID, PVOID*) {
     g_ZSTD_getErrorName = (ZSTD_getErrorName_t)GetProcAddress(z, "ZSTD_getErrorName");
     auto d              = (ZSTD_decompress_t)GetProcAddress(z, "ZSTD_decompress");
     if (d && g_ZSTD_isError) { g_ZSTD_decompress = d; g_zstdState = 0; Log("zstd: loaded %ls", path); }
-    else { g_zstdState = 4; Log("zstd: libzstd.dll is missing exports"); }
+    else { g_zstdState = 4; Log("zstd: %ls is missing exports", kZstdDll); }
     return TRUE;
 }
 // zstd_missing_warning (on by default): when zstd support is on and libzstd.dll cannot be used,
@@ -612,7 +624,28 @@ static int __cdecl Unpack_Hook(const uint8_t* p, uint32_t cb, void* out, uint32_
     }
     return rv;
 }
-#endif // !SC_X64
+
+// zstd=1: steam.exe always (its downloads); any other process with the _ext steamclient
+// (a game, or a game server it starts) too, for the downloads its steamclient does itself -
+// game servers fetch Workshop items that way. The missing-library box is steam.exe's only.
+static void SetupZstd() {
+    if (!Cfg(L"zstd", 1) || g_isOverlay) return;
+#if SC_X64
+    static const BYTE ens[] = { 0x48,0x89,0x5C,0x24,0x08,0x57,0x48,0x83,0xEC,0x20,0xF6,0x41,0x27,0x01 };
+    static const BYTE seek[] = { 0x48,0x89,0x5C,0x24,0x08,0x57,0x48,0x83,0xEC,0x20,0x41,0x8B,0xD8,0x48,0x8B,0xF9 };
+    if (memcmp(g_sc + RVA_EnsureCapacity, ens, sizeof(ens)) || memcmp(g_sc + RVA_SeekPut, seek, sizeof(seek))) {
+        Log("zstd: steamclient64's buffer helpers differ - zstd chunks left to steamclient (not the July 2023 build?)");
+        return;
+    }
+#endif
+    g_EnsureCapacity  = (EnsureCapacity_t)(g_sc + RVA_EnsureCapacity);
+    g_SeekPut         = (SeekPut_t)(g_sc + RVA_SeekPut);
+    g_RtlComputeCrc32 = (RtlComputeCrc32_t)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlComputeCrc32");
+    if (Hook(CheckTarget(T_Unpack, "Unpack"), (void*)Unpack_Hook, (void**)&Unpack_Orig, "Unpack (VSZa)") &&
+        g_isSteam && Cfg(L"zstd_missing_warning", 1)) {
+        if (HANDLE t = CreateThread(nullptr, 0, ZstdWarnThread, nullptr, 0, nullptr)) CloseHandle(t);
+    }
+}
 
 // ===========================================================================
 // MessageLite::ParseFromArray (both archs): response capture for the UGC bridge,
@@ -19697,9 +19730,11 @@ static void AddClientExports(BYTE* base) {
         kFwdDll, rva, (const char*)best->Name, nNames + 2);
 }
 
+static void CdnPatchModule(BYTE* base, const UNICODE_STRING* name, const char* alt);
 static void OnSteamclient(BYTE* base) {
     if (InterlockedExchange(&g_doneSteamclient, 1)) return;
     g_sc = base;
+    CdnPatchModule(base, nullptr, "steamclient");                // (already loaded in games: no notification for it)
     Log("steamclient at %s", P(g_sc).s);
     if (!g_isSteam && Cfg(L"client_exports", 1)) AddClientExports(base);
 #if !SC_X64
@@ -19731,17 +19766,9 @@ static void OnSteamclient(BYTE* base) {
         Log("registry: %d SteamClient versions added, newest is now SteamClient%03d", n, RegistryNewestSteamClient());
     }
     g_registryReady = 1;
+    SetupZstd();
 #if !SC_X64
     UpdateSteamUIApi();
-    if (g_isSteam && Cfg(L"zstd", 1)) {
-        g_EnsureCapacity  = (EnsureCapacity_t)(g_sc + RVA_EnsureCapacity);
-        g_SeekPut         = (SeekPut_t)(g_sc + RVA_SeekPut);
-        g_RtlComputeCrc32 = (RtlComputeCrc32_t)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlComputeCrc32");
-        if (Hook(CheckTarget(T_Unpack, "Unpack"), (void*)Unpack_Hook, (void**)&Unpack_Orig, "Unpack (VSZa)") &&
-            Cfg(L"zstd_missing_warning", 1)) {
-            if (HANDLE t = CreateThread(nullptr, 0, ZstdWarnThread, nullptr, 0, nullptr)) CloseHandle(t);
-        }
-    }
     if (g_isSteam && Cfg(L"redirect_game_steamclient", 1)) RedirectGameSteamclient();
     if (g_isSteam && Cfg(L"ugc_bridge", 1)) SetupUgcBridge();
     if (g_isSteam && g_adaptersOn) SetupRemotePlaySnapshot();
@@ -19784,6 +19811,104 @@ using ChPushCmd_t = bool (__fastcall*)(void* self, void* edx, BYTE* cmd);
 static ChReadCmd_t ChReadCmd_Orig;
 static ChPushCmd_t ChPushCmd_Orig;
 
+// ---- web page file dialogs (<input type=file>: the avatar upload, attachments) ----
+// The CEF 126 webhelper's CMsgFileLoadDialog (82) and CMsgFileLoadDialogResponse (33) have
+// new fields in the middle, so the field numbers moved:
+//   dialog    2023: 1 browser_handle, 2 title, 3 initialFile, 4 accept_types*, 5 is_save
+//             new:  1 browser_handle, 2 owning_browser_handle, 3 title, 4 initialFile,
+//                   5 accept_types*, 6 is_save, 7 choose_directory, 8 filters*
+//   response  2023: 1 browser_handle, 2 files*
+//             new:  1 browser_handle, 2 owning_browser_handle, 3 bsuccess, 4 files*
+// The webhelper read the 2023 client's answer as "no success, no files", so a picked file
+// never reached the page. Both messages are rewritten where the numbers are translated.
+static const int kCmdFileDialog = 82, kCmdFileDialogResp = 33;
+static const DWORD RVA_CH_BufEnsureCapacity = 0xCC6F0;   // CUtlBuffer::EnsureCapacity(int) (chromehtml)
+static BYTE* g_chBase;
+static struct { uint32_t browser, owner; } g_fdOwner[8]; static LONG g_fdOwnerN;
+// [size][eCmd][browser][protobuf]: size = protobuf length; +0x24 (put) = 12 + size
+static void CefFileDialogIn(BYTE* c) {
+    BYTE* mem = *(BYTE**)(c + 0x14);
+    int put = *(int*)(c + 0x24);
+    if (!mem || put < 12) return;
+    uint32_t len = *(uint32_t*)mem;
+    if (12 + len != (uint32_t)put) { static bool w; if (!w) { w = true; Log("cef: file dialog - unexpected buffer (%u / %d), left as is", len, put); } return; }
+    HANDLE heap = GetProcessHeap();
+    BYTE* o = (BYTE*)HeapAlloc(heap, 0, len + 16);
+    if (!o) return;
+    PbW w = { o, 0, len + 16 };
+    PbR r = { mem + 12, mem + 12 + len, true };
+    // (these hooks run only with the newer webhelper; a string in field 2 would be the 2023 title)
+    PbField f; uint32_t browser = 0, owner = 0; bool hasOwner = false, isNew = true;
+    while (PbRNext(r, f)) {
+        if (f.num == 2 && f.wt == 0) { owner = (uint32_t)f.v; hasOwner = true; }
+        if (f.num == 2 && f.wt == 2) isNew = false;
+    }
+    if (!r.ok || !isNew) { HeapFree(heap, 0, o); return; }
+    r = { mem + 12, mem + 12 + len, true };
+    int nTypes = 0;
+    while (PbRNext(r, f)) {
+        switch (f.num) {
+        case 1: if (f.wt == 0) { browser = (uint32_t)f.v; PbWTagVarint(w, 1, f.v); } break;
+        case 3: if (f.wt == 2) PbWTagBytes(w, 2, f.d, f.len); break;              // title
+        case 4: if (f.wt == 2) PbWTagBytes(w, 3, f.d, f.len); break;              // initialFile
+        case 5: if (f.wt == 2) { PbWTagBytes(w, 4, f.d, f.len); nTypes++; } break; // accept_types
+        case 6: if (f.wt == 0) PbWTagVarint(w, 5, f.v); break;                    // is_save
+        default: break;                                                           // owner, choose_directory, filters
+        }
+    }
+    if (w.n <= len) {
+        memcpy(mem + 12, o, w.n);
+        *(uint32_t*)mem = w.n;
+        *(int*)(c + 0x24) = 12 + (int)w.n;
+        if (hasOwner) {
+            LONG i = InterlockedIncrement(&g_fdOwnerN) - 1;
+            g_fdOwner[i & 7].browser = browser; g_fdOwner[i & 7].owner = owner;
+        }
+        static LONG n;
+        if (InterlockedIncrement(&n) <= 5) Log("cef: file dialog for browser %u (owner %u, %d type(s)) - passed on in the 2023 layout", browser, owner, nTypes);
+    }
+    HeapFree(heap, 0, o);
+}
+static void CefFileDialogOut(BYTE* cmd) {
+    BYTE* mem = *(BYTE**)(cmd + 0x14);
+    int put = *(int*)(cmd + 0x24);
+    if (!mem || put < 12 || !g_chBase) return;
+    uint32_t len = *(uint32_t*)mem;
+    if (12 + len != (uint32_t)put) return;
+    PbR r = { mem + 12, mem + 12 + len, true };
+    PbField f; uint32_t browser = 0; int files = 0; bool old = false;
+    while (PbRNext(r, f)) {
+        if (f.num == 1 && f.wt == 0) browser = (uint32_t)f.v;
+        if (f.num == 2 && f.wt == 2) { old = true; files++; }
+        if (f.num >= 3) return;                                   // already the new layout (pushed twice)
+    }
+    if (!r.ok || (!old && len > 6)) return;
+    uint32_t owner = browser;
+    for (int i = 0; i < 8; i++) if (g_fdOwner[i].browser == browser && g_fdOwner[i].owner) owner = g_fdOwner[i].owner;
+    HANDLE heap = GetProcessHeap();
+    uint32_t cap = len + 24;
+    BYTE* o = (BYTE*)HeapAlloc(heap, 0, cap);
+    if (!o) return;
+    PbW w = { o, 0, cap };
+    PbWTagVarint(w, 1, browser);
+    PbWTagVarint(w, 2, owner);
+    PbWTagVarint(w, 3, files > 0 ? 1 : 0);
+    r = { mem + 12, mem + 12 + len, true };
+    while (PbRNext(r, f)) if (f.num == 2 && f.wt == 2) PbWTagBytes(w, 4, f.d, f.len);
+    if (w.n <= cap) {
+        ((void (__thiscall*)(void*, int))(g_chBase + RVA_CH_BufEnsureCapacity))(cmd + 0x10, 12 + (int)w.n);
+        mem = *(BYTE**)(cmd + 0x14);
+        if (mem && *(int*)(cmd + 0x18) >= 12 + (int)w.n) {
+            memcpy(mem + 12, o, w.n);
+            *(uint32_t*)mem = w.n;
+            *(int*)(cmd + 0x24) = 12 + (int)w.n;
+            static LONG n;
+            if (InterlockedIncrement(&n) <= 5) Log("cef: file dialog answer for browser %u - %d file(s), passed on in the newer layout", browser, files);
+        } else Log("cef: file dialog answer - the buffer could not grow, left as is");
+    }
+    HeapFree(heap, 0, o);
+}
+
 // a command buffer: +0 m_eCmd, +0x14 serialised bytes ([size][eCmd][browser][protobuf]), +0x24 bytes written
 static bool __fastcall ChReadCmd_Hook(void* self, void* edx, BYTE** out) {
     bool r = ChReadCmd_Orig(self, edx, out);
@@ -19795,6 +19920,7 @@ static bool __fastcall ChReadCmd_Hook(void* self, void* edx, BYTE** out) {
             *(int*)c = m;
             BYTE* mem = *(BYTE**)(c + 0x14);
             if (mem && *(int*)(mem + 4) == e) *(int*)(mem + 4) = m;
+            if (m == kCmdFileDialog) CefFileDialogIn(c);
         }
     }
     return r;
@@ -19807,6 +19933,7 @@ static bool __fastcall ChPushCmd_Hook(void* self, void* edx, BYTE* cmd) {
         int e = *(int*)cmd;
         BYTE* mem = *(BYTE**)(cmd + 0x14);
         int put = *(int*)(cmd + 0x24);
+        if (e == kCmdFileDialogResp && mem && put >= 12) { CefFileDialogOut(cmd); mem = *(BYTE**)(cmd + 0x14); put = *(int*)(cmd + 0x24); }
         if (e > 0 && e < (int)sizeof(g_cefOut) && mem && put >= 12) {
             int w = *(int*)(mem + 4);
             if (w == e || w == g_cefOut[e]) *(int*)(mem + 4) = g_cefOut[e];
@@ -19900,6 +20027,9 @@ static void OnChromeHtml(BYTE* base) {
     for (int i = 0; i < (int)sizeof(g_cefOut); i++) g_cefOut[i] = (BYTE)(i <= 131 ? i : i == 132 ? 133 : i + 5);
     for (int i = 0; i < (int)sizeof(g_cefIn); i++) g_cefIn[i] = 1;
     for (int i = 0; i < (int)sizeof(g_cefOut); i++) g_cefIn[g_cefOut[i]] = (BYTE)i;
+    static const BYTE ens[] = { 0x55, 0x8B, 0xEC, 0x8B, 0x45, 0x08, 0x56, 0x8B, 0xF1, 0x57, 0x8D, 0x78, 0x01, 0xF6, 0x46, 0x1F, 0x01 };
+    if (!memcmp(base + RVA_CH_BufEnsureCapacity, ens, sizeof(ens))) g_chBase = base;
+    else Log("cef: chromehtml's buffer code differs - web page file dialogs not translated");
     bool ok = Hook(base + RVA_CH_ReadCommand, (void*)ChReadCmd_Hook, (void**)&ChReadCmd_Orig, "chromehtml!ReadCommand");
     ok = Hook(base + RVA_CH_PushCommand, (void*)ChPushCmd_Hook, (void**)&ChPushCmd_Orig, "chromehtml!PushCommand") && ok;
     Log("cef: %ls is a newer webhelper - command numbers %s", kSub[which], ok ? "translated (132 and up)" : "NOT translated (hook failed)");
@@ -20004,8 +20134,64 @@ static void StripSteamFromPath() {
 #if !SC_X64
 static void WerTier0(BYTE* base);
 #endif
+// community_assets_cdn (on by default): the 2023 modules take community images - achievement
+// icons, app icons, profile items, chat images - from "https://cdn.steamstatic.com/steamcommunity/
+// public/" + images/... (steamclient's urlhelper 2023 x86 722480, SteamUI 2DE240, friendsui EEF40,
+// gameoverlayui). Images uploaded in the last years are not served there any more, so new games'
+// achievement icons (and app icons) stay empty. Current clients use
+// "https://shared.steamstatic.com/community_assets/" + images/... for all of them, which also
+// serves the older images. That string is shorter, so it is written over the old one in each
+// Steam module as it loads (NUL-padded; the China realm's and the beta host stay).
+static const char kCdnOld[] = "https://cdn.steamstatic.com/steamcommunity/public/";
+static const char kCdnNew[] = "https://shared.steamstatic.com/community_assets/";
+static_assert(sizeof(kCdnNew) <= sizeof(kCdnOld), "community CDN string must fit");
+static int g_cdnOn = -1;
+static void CdnPatchModule(BYTE* base, const UNICODE_STRING* name, const char* alt) {
+    if (g_cdnOn < 0) g_cdnOn = Cfg(L"community_assets_cdn", 1) ? 1 : 0;
+    if (!g_cdnOn || !base) return;
+    auto dos = (IMAGE_DOS_HEADER*)base;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return;
+    auto nt = (IMAGE_NT_HEADERS*)(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return;
+    auto sec = IMAGE_FIRST_SECTION(nt);
+    int hits = 0;
+    for (int i = 0; i < nt->FileHeader.NumberOfSections; i++, sec++) {
+        DWORD ch = sec->Characteristics;
+        if ((ch & IMAGE_SCN_MEM_EXECUTE) || !(ch & IMAGE_SCN_CNT_INITIALIZED_DATA)) continue;
+        BYTE* p = base + sec->VirtualAddress;
+        DWORD n = sec->Misc.VirtualSize;
+        const DWORD L = sizeof(kCdnOld);                       // with its NUL
+        if (n < L + 1) continue;
+        for (DWORD o = 1; o + L <= n; o++) {
+            if (p[o] != 'h' || p[o - 1] != 0 || memcmp(p + o, kCdnOld, L)) continue;
+            DWORD old;
+            if (!VirtualProtect(p + o, L, PAGE_READWRITE, &old)) continue;
+            memcpy(p + o, kCdnNew, sizeof(kCdnNew));
+            memset(p + o + sizeof(kCdnNew), 0, L - sizeof(kCdnNew));
+            VirtualProtect(p + o, L, old, &old);
+            hits++; o += L - 1;
+        }
+    }
+    if (!hits) return;
+    // (wsprintf has no "%.*" - the module name is copied out instead)
+    WCHAR nm[64]; nm[0] = 0;
+    if (name && name->Buffer) {
+        int n = (int)(name->Length / 2); if (n > 63) n = 63;
+        for (int i = 0; i < n; i++) nm[i] = name->Buffer[i];
+        nm[n] = 0;
+    } else if (alt) { int i = 0; for (; alt[i] && i < 63; i++) nm[i] = (WCHAR)alt[i]; nm[i] = 0; }
+    Log("community-cdn: %ls - community images (achievement icons, app icons) now from %s (%d)", nm[0] ? nm : L"?", kCdnNew, hits);
+}
+static bool InSteamDir(const UNICODE_STRING* full) {
+    if (!full || !full->Buffer) return false;
+    int n = lstrlenW(g_dir);
+    if ((int)(full->Length / 2) < n) return false;
+    return CompareStringW(LOCALE_INVARIANT, NORM_IGNORECASE, full->Buffer, n, g_dir, n) == CSTR_EQUAL;
+}
+
 static VOID CALLBACK DllNotification(ULONG reason, const DLL_NOTIF_DATA* d, PVOID) {
     if (reason != 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */ || !d) return;
+    if (InSteamDir(d->FullDllName)) CdnPatchModule((BYTE*)d->DllBase, d->BaseDllName, nullptr);
 #if !SC_X64
     if (g_isOverlay) {   // overlay process: only the friendsui patch and the CEF command translation
         if (NameIs(d->BaseDllName, L"friendsui.dll")) { ArmFriendsInvisible((BYTE*)d->DllBase); ArmFriendsWebTips((BYTE*)d->DllBase); ArmFriendsSnooze((BYTE*)d->DllBase); }
@@ -20271,7 +20457,8 @@ static void Init() {
         LONG st = reg ? reg(0, DllNotification, nullptr, &g_notifCookie) : -1;
         if (BYTE* fu = FindModule(L"friendsui.dll")) { ArmFriendsInvisible(fu); ArmFriendsWebTips(fu); ArmFriendsSnooze(fu); }
         if (BYTE* ch = FindModule(L"chromehtml.dll")) { OnChromeHtml(ch); EnableAll(); }
-        if (BYTE* go = FindModule(L"gameoverlayui.dll")) { ArmOverlayLinks(go); EnableAll(); }
+        if (BYTE* go = FindModule(L"gameoverlayui.dll")) { CdnPatchModule(go, nullptr, "gameoverlayui.dll"); ArmOverlayLinks(go); EnableAll(); }
+        if (BYTE* fu = FindModule(L"friendsui.dll")) CdnPatchModule(fu, nullptr, "friendsui.dll");
         Log("overlay: waiting for friendsui.dll / chromehtml.dll / gameoverlayui.dll (notification %s)", st == 0 ? "ok" : "FAILED");
         return;
     }
@@ -20301,12 +20488,15 @@ static void Init() {
     // no_browser_external_links in the overlay (with -no-browser): sc_ext goes in
     bool ovLinks = g_isSteam && g_noBrowser && Cfg(L"no_browser_external_links", 0) && Cfg(L"overlay_no_browser_external_links", 1);
     if (ovLinks) g_overlayInject = true;
+    bool ovCdn = g_isSteam && Cfg(L"community_assets_cdn", 1);   // the overlay's own copy of the image host
+    if (ovCdn) g_overlayInject = true;
     if (g_isSteam && g_overlayInject) {
         bool fr = (g_fuiInvisible && Cfg(L"overlay_friends_invisible", 1)) || (g_fuiSnooze && Cfg(L"overlay_friends_snooze", 1));
         bool cef = CefOverlayWanted();
         Log("overlay: sc_ext goes into GameOverlayUI.exe (%s%s%s%s%s)", fr ? "Friends status menu" : "",
             fr && cef ? ", " : "", cef ? "CEF command numbers" : "",
             (fr || cef) && ovLinks ? ", " : "", ovLinks ? "web links to the default browser" : "");
+        if (ovCdn) Log("overlay: ... and community images from the current host (community_assets_cdn)");
     }
 #endif
 
