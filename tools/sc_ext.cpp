@@ -5022,7 +5022,7 @@ static void** g_dlUgcVtbl;
 static void*  g_dlUgcCmdOrig;
 
 struct DlItem { uint32_t appid; bool active, paused, completed; int queue; uint32_t doneTime; uint64_t total; };
-struct DlRow  { uint32_t appid; int h; uint32_t sig; uint64_t total; BYTE art;       // art: 0 as built, 1 fallback wanted, 2 fallback sent
+struct DlRow  { uint32_t appid; int h; uint32_t sig; uint64_t total; BYTE art;       // art: 0 as built, 1/3 fallback 1/2 wanted, 2/4 sent
                 DWORD born; BYTE answers, told; int tall; };                          // art diagnosis: answers seen, 8 s report written
 enum { DL_DOWNLOADING, DL_QUEUED, DL_PAUSED, DL_COMPLETED };
 static bool   g_dlRowsOk;                 // stage-2 checks passed
@@ -5437,6 +5437,62 @@ static bool DlArtDecode(const BYTE* body, uint32_t size, int* outW, int* outH) {
     ((ULONG (__stdcall*)(void*))(*(void***)stream)[2])(stream);      // IStream::Release (frees mem)
     return done;
 }
+// the size the row's layout was made for (capsule_231x87); a bigger picture in g_artRgba is
+// scaled down to that width (area average, aspect kept)
+static const int kRowArtW = 231, kRowArtH = 87;
+static BYTE g_artSmall[kRowArtW * 2 * kRowArtH * 2 * 4];
+static void DlArtFit(int* pw, int* ph) {
+    int w = *pw, h = *ph;
+    if (w <= kRowArtW && h <= kRowArtH) return;
+    int nw = kRowArtW, nh = MulDiv(h, kRowArtW, w);
+    if (nh > kRowArtH * 2) { nh = kRowArtH * 2; nw = MulDiv(w, nh, h); }
+    if (nw < 1) nw = 1; if (nh < 1) nh = 1;
+    for (int y = 0; y < nh; y++) {
+        int y0 = MulDiv(y, h, nh), y1 = MulDiv((y + 1), h, nh); if (y1 <= y0) y1 = y0 + 1;
+        for (int x = 0; x < nw; x++) {
+            int x0 = MulDiv(x, w, nw), x1 = MulDiv((x + 1), w, nw); if (x1 <= x0) x1 = x0 + 1;
+            unsigned sr = 0, sg = 0, sb = 0, n = 0;
+            for (int yy = y0; yy < y1 && yy < h; yy++) {
+                const BYTE* p = g_artRgba + ((size_t)yy * w + x0) * 4;
+                for (int xx = x0; xx < x1 && xx < w; xx++, p += 4) { sr += p[0]; sg += p[1]; sb += p[2]; n++; }
+            }
+            if (!n) n = 1;
+            BYTE* d = g_artSmall + ((size_t)y * nw + x) * 4;
+            d[0] = (BYTE)(sr / n); d[1] = (BYTE)(sg / n); d[2] = (BYTE)(sb / n); d[3] = 0xFF;
+        }
+    }
+    CopyMemory(g_artRgba, g_artSmall, (size_t)nw * nh * 4);
+    *pw = nw; *ph = nh;
+}
+// vgui_downloads_full_capsule (on): appdownloadpanel.layout places the picture at 192x85, but
+// the row asks for capsule_231x87 and draws it 1:1, so the right 39 pixels (and 2 rows) were cut
+// off. After the row's own layout the picture panel (and the Workshop banner under it) gets the
+// capsule's size, and the name / button / progress / details columns move right by the same.
+static void* g_dlRowLayoutOrig;
+static void __fastcall DlRow_PerformLayout(BYTE* row, void* edx) {
+    ((void (__fastcall*)(BYTE*, void*))g_dlRowLayoutOrig)(row, edx);
+    void* img = *(void**)(row + kRowImagePanel);
+    if (!img || !Readable(img)) return;
+    int x, y, w, h;
+    PanelGetPos(img, &x, &y); PanelGetSize(img, &w, &h);
+    if (w <= 0 || w >= kRowArtW) return;
+    int d = kRowArtW - w;
+    ((SetInt2_t)UiF(F_PanelSetSize))(img, kRowArtW, h < kRowArtH ? kRowArtH : h);
+    if (void* wb = ((FindChild_t)UiF(F_FindChildByName))(row, "workshopbanner", false)) {
+        int bw, bh; PanelGetSize(wb, &bw, &bh);
+        if (bw > 0) ((SetInt2_t)UiF(F_PanelSetSize))(wb, bw + d, bh);
+    }
+    static const char* const moved[] = {
+        "namelabel", "dashlabel", "launchbutton", "downloadprogressbar", "settingslink",
+        "downloadtotallabel", "downloadtotalfield", "starttimelabel", "starttimefield",
+        "timecompletedlabel", "timecompletedfield", "pausereasonlabel", "pausereasonfield",
+        "timeremaininglabel", "timeremainingfield" };
+    for (const char* n : moved)
+        if (void* c = ((FindChild_t)UiF(F_FindChildByName))(row, n, false)) {
+            int cx, cy; PanelGetPos(c, &cx, &cy);
+            if (cx >= x + w) ((SetInt2_t)UiF(F_PanelSetPos))(c, cx + d, cy);   // only what sits right of the picture
+        }
+}
 // what the row's handler does once it has RGBA: texture + picture object + SetImage
 static bool DlArtSet(BYTE* row, int w, int h) {
     void* surf = UiGlobal(RVA_UI_SurfaceGetter);
@@ -5478,17 +5534,44 @@ static void __fastcall DlRow_ArtDone(BYTE* row, void* edx, BYTE* res, bool ioFai
     if (r && r->answers < 255) r->answers++;
     Log("vgui-downloads: art for app %u - answer: %s, HTTP %d, %u bytes%s%s%s -> %s", appid,
         ioFail ? "I/O failure" : (res && res[0x10]) ? "request ok" : "request failed", status, size,
-        got ? ", " : size ? ", body not readable" : "", got ? what : "", (r && r->art == 2) ? " (second try)" : "",
+        got ? ", " : size ? ", body not readable" : "", got ? what : "", (r && r->art == 2) ? " (store art host)" : (r && r->art == 4) ? " (hashed name, client CDN)" : "",
         (img && img != before) ? "picture made" : img ? "picture unchanged" : "NO picture");
     if (img && img != before && Readable(img))
         Log("vgui-downloads: art for app %u - picture is %dx%d, texture %d", appid, *(int*)(img + 0x14), *(int*)(img + 0x18), *(int*)(img + 8));
+    // the client's CDN answers a newer game's missing capsule with a small blank grey stand-in
+    // (200 OK, under 4 KB - as in the library's header art): taken off again and counted as a miss
+    if (ok && got && size < 4096 && g_dlArtFallback && r && r->art == 0) {
+        if (img && img != before) {
+            if (void* panel = *(void**)(row + kRowImagePanel)) ((PtrArg_t)VSLOT(panel, IMG_SetImage))(panel, nullptr);
+            *(void**)(row + kRowImage) = nullptr;
+            img = nullptr;
+        }
+        Log("vgui-downloads: art for app %u - only the CDN's blank stand-in (%u bytes), looking elsewhere", appid, size);
+        ok = false;
+    }
     if (ok && !img && got && g_dlArtFallback && g_dlArtDecodeOk) {       // a 200 the client's JPEG reader would not take
         int w = 0, h = 0;
         if (!DlArtDecode(body, size, &w, &h)) Log("vgui-downloads: art for app %u - Windows could not read it either, left without a picture", appid);
-        else if (DlArtSet(row, w, h))         Log("vgui-downloads: art for app %u - read by Windows instead: picture %dx%d set", appid, w, h);
+        else {
+            DlArtFit(&w, &h);
+            if (DlArtSet(row, w, h)) Log("vgui-downloads: art for app %u - read by Windows instead: picture %dx%d set", appid, w, h);
+        }
     }
-    if (ok || (r && r->art == 2)) return;
-    if (r && !r->art && g_dlArtFallback) r->art = 1;             // sent from the next sync, not from inside the callback
+    else if (ok && img && img != before && got && g_dlArtFallback && g_dlArtDecodeOk && Readable(img) &&
+             (*(int*)(img + 0x14) > kRowArtW || *(int*)(img + 0x18) > kRowArtH)) {
+        // Since 2024 Valve's small capsules are uploaded at twice the size (462x174); the row draws
+        // its picture 1:1, so only the top-left quarter showed. Scaled down to the row's 231x87.
+        int w = 0, h = 0, ow = *(int*)(img + 0x14), oh = *(int*)(img + 0x18);
+        void* surf = UiGlobal(RVA_UI_SurfaceGetter);
+        if (surf && DlArtDecode(body, size, &w, &h)) {
+            DlArtFit(&w, &h);
+            ((void (__thiscall*)(void*, int, const BYTE*, int, int, int))VSLOT(surf, SURF_SetTextureRGBA))(surf, *(int*)(img + 8), g_artRgba, w, h, 0);
+            *(int*)(img + 0x14) = w; *(int*)(img + 0x18) = h;
+            Log("vgui-downloads: art for app %u - picture %dx%d scaled to %dx%d", appid, ow, oh, w, h);
+        }
+    }
+    if (ok || (r && r->art == 4)) return;
+    if (r && g_dlArtFallback && (r->art == 0 || r->art == 2)) r->art++;   // sent from the next sync, not from inside the callback
 }
 static void DlArtWrap(BYTE* row, uint32_t appid) {
     BYTE* cr = row + kRowArtCall;
@@ -5510,11 +5593,19 @@ static void DlArtReport(BYTE* row, DlRow& r) {
     Log("vgui-downloads: art for app %u after 8 s - %s, %u answer(s), call now %08x%08x, image panel %dx%d in a %dx%d row", r.appid,
         img ? "row HAS a picture" : "row has NO picture", (unsigned)r.answers, (unsigned)h[1], (unsigned)h[0], pw, ph, rw, rh);
 }
-static void DlArtFallback(BYTE* row, uint32_t appid) {
+// Fallbacks, one per failed answer: 1. Valve's current store art host
+// (shared.akamai.steamstatic.com/store_item_assets/steam/apps/<appid>/<file>) - newer games'
+// art (and re-uploaded art) is only there, under a hashed folder the app info names
+// ("common/small_capsule/english", e.g. "<hash>/capsule_231x87.jpg"); 2. the client's own CDN with
+// that hashed name (as before), if the app info names one.
+static const char kStoreAssetsApps[] = "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps";
+static void DlArtFallback(BYTE* row, uint32_t appid, int attempt) {
     static char name[200];
     AppStr(appid, "common/small_capsule/english", name, sizeof(name));
-    if (!name[0] || lstrcmpiA(name, "capsule_231x87.jpg") == 0) {
-        Log("vgui-downloads: art for app %u - the app info names no other file (\"%s\"), left without art", appid, name); return;
+    bool hashed = name[0] && lstrcmpiA(name, "capsule_231x87.jpg") != 0;
+    if (!name[0]) lstrcpyA(name, "capsule_231x87.jpg");
+    if (attempt == 2 && !hashed) {
+        Log("vgui-downloads: art for app %u - the app info names no other file, left without art", appid); return;
     }
     for (const char* c = name; *c; c++) {
         bool fine = (*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') || (*c >= '0' && *c <= '9') ||
@@ -5527,7 +5618,8 @@ static void DlArtFallback(BYTE* row, uint32_t appid) {
     int rc = ((RetInt_t)VSLOT(utils, 0x98))(utils);                  // as the row's constructor picks the CDN
     int realm = (rc == 7 || rc == 8) ? 2 : 1;
     int universe = ((RetInt_t)VSLOT(utils, 0x18))(utils);
-    const char* base = ((const char* (__cdecl*)(int, int))(g_uiBase + RVA_UI_CdnAppsBase))(universe, realm);
+    const char* base = attempt == 1 ? kStoreAssetsApps
+                                    : ((const char* (__cdecl*)(int, int))(g_uiBase + RVA_UI_CdnAppsBase))(universe, realm);
     if (!base || !base[0] || lstrlenA(base) > 200) return;
     static char url[512];
     wsprintfA(url, "%s/%u/%s", base, appid, name);
@@ -6108,7 +6200,7 @@ static void DlSync() {
             else                         ((NoArg_t)(g_uiBase + RVA_UI_RowSetPaused))(row);     // "Update Required" + Download Now
         }
         if (row && st == DL_DOWNLOADING) ((NoArg_t)VSLOT(row, VT_OnTick))(row);   // rate / progress / time remaining
-        if (row && r.art == 1) { r.art = 2; DlArtFallback((BYTE*)row, r.appid); }
+        if (row && (r.art == 1 || r.art == 3)) { r.art++; DlArtFallback((BYTE*)row, r.appid, r.art == 2 ? 1 : 2); }
         if (row && !r.told && GetTickCount() - r.born >= 8000) { r.told = 1; DlArtReport((BYTE*)row, r); }
         next[nn++] = r;
     }
@@ -14413,6 +14505,15 @@ static void ArmVguiDownloads(BYTE* base) {
             if (g_dlSumVtbl) { g_dlCls[DC_SUM].baseGet = g_dlSumVtbl[0]; g_dlSumVtbl[0] = (void*)&DlGetMap_Sum; }
         }
         g_dlRowsOk = ok && g_dlPageVtbl && g_dlListVtbl && g_dlSumVtbl;
+        if (g_dlRowsOk && Cfg(L"vgui_downloads_full_capsule", 1) && !g_dlRowLayoutOrig) {
+            void** slot = rvt + VT_PerformLayout / 4;
+            DWORD old;
+            if (VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old)) {
+                g_dlRowLayoutOrig = *slot; *slot = (void*)&DlRow_PerformLayout;
+                VirtualProtect(slot, sizeof(void*), old, &old);
+                Log("vgui-downloads: row pictures get the capsule's full 231x87 (the layout's 192x85 cut it off)");
+            }
+        }
         {
             static const Sig hs[] = {
                 { RVA_UI_PanelCtor,      { 0x55, 0x8B, 0xEC, 0x83, 0x7D, 0x10, 0x00, 0x56, 0x57, 0x8B, 0xF9, 0x74, 0x18, 0xC7 }, 14 },

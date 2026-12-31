@@ -71,7 +71,7 @@ Options marked "NOT in the original client" add something no Valve client had; t
 
 - Game and Workshop rows in sections with collapse arrows, scroll bar, header values, Network / Disk graph, Pause / Resume, row buttons
 
-- Row art fallback through Windows (vgui_downloads_art_fallback=1)
+- Row art fallback through Windows (vgui_downloads_art_fallback=1); newer games' art from the store art host, 2x capsules scaled down, the CDN's grey stand-in replaced (new, untested)
 
 - Library strip above the page (vgui_downloads_library_strip=1)
 
@@ -711,7 +711,26 @@ stage 2 (this build)  game rows: one CAppDownloadPanel per item in the client's 
                         vgui_downloads_art_fallback=1 those bytes are decoded by Windows
                         (GDI+, loaded only then) and given to the row the way its own
                         handler does it. The same switch repeats a refused request (not
-                        HTTP 200) once with the file name from the game's app info.
+                        HTTP 200) with the file name from the game's app info - first on
+                        Valve's current store art host (shared.akamai.steamstatic.com/
+                        store_item_assets/steam/apps/<appid>/<hashed name>), where newer
+                        games' art and re-uploaded art are, then on the client's CDN.
+                      - newer games: the client's CDN answers a missing capsule with a
+                        small blank grey stand-in (200, under 4 KB). With the switch on
+                        that picture is taken off again and the store art host is asked.
+                      - art uploaded since 2024 is twice the size (462x174); the row
+                        draws its picture 1:1, so only the top-left quarter showed. With
+                        the switch on, a picture bigger than 231x87 is decoded again by
+                        Windows and scaled down to 231 wide (area average) in the same
+                        texture.
+                      - vgui_downloads_full_capsule=1: appdownloadpanel.layout places the
+                        picture at 192x85, while the row asks for capsule_231x87 and draws
+                        it 1:1, so the right 39 pixels were always cut off. After the row's
+                        own layout (its PerformLayout, slot 128h of the row's vtable) the
+                        picture and the Workshop banner under it get 231 wide (87 tall),
+                        and the controls to their right in the name and details columns
+                        move right by the same; the right-hand column stays. 0 = as the
+                        layout has it. (new, untested)
                       The log follows each row's picture ("art for app N - request ...",
                       "- answer: ...", "- read by Windows instead ...", "after 8 s - ...").
                       Section headings: as in the 2020 list, the game that is downloading
