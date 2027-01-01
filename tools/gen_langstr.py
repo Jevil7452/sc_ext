@@ -6,7 +6,9 @@ TOKENS=['LaunchOptionsDialog_Remember','LaunchOptionsDialog_Ask','LaunchOptionsD
         'Settings_SystemReport_Title','Settings_SystemReport_Desc','Settings_SystemReport_PleaseWait',
         'Settings_SystemReport_Uploading','Settings_SystemReport_Submit','Settings_SystemReport_Copy',
         'Settings_SystemReport_Close','Settings_SystemReport_SubmitOK_Desc','Settings_SystemReport_SubmitFail_Desc',
-        'GameAction_Stop','GameAction_Terminating','Menu_YearInReview','Menu_PersonalCalendar']
+        'GameAction_Stop','GameAction_Terminating','Menu_YearInReview','Menu_PersonalCalendar',
+        'AppDetails_FriendsPlayedRecently','AppDetails_FriendsPlayedRecently_Plural','AppDetails_FriendsPlayed',
+        'AppDetails_FriendsPlayed_Plural','AppDetails_FriendsWishlisted','AppDetails_FriendsWishlisted_Plural','Playtime_Hours']
 def table(path):
     s=open(path,encoding='utf-8').read()
     vals=dict(re.findall(r'([\w$]+)=`((?:[^`\\]|\\.)*)`',s))

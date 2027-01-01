@@ -164,7 +164,7 @@ static bool Utf8Valid(const BYTE* s) {
     return true;
 }
 static const char* Loc(const char* key, const char* def) {
-    static struct { char key[48]; char* text; } cache[32];
+    static struct { char key[48]; char* text; } cache[64];
     static int count;
     static CRITICAL_SECTION* lockp;
     static CRITICAL_SECTION lock;
@@ -195,7 +195,7 @@ static const char* Loc(const char* key, const char* def) {
         text = (char*)HeapAlloc(GetProcessHeap(), 0, lstrlenA(src) + 1);
         if (text) lstrcpyA(text, src);
     }
-    if (count < 32) { lstrcpynA(cache[count].key, key, sizeof(cache[count].key)); cache[count].text = text; count++; }
+    if (count < 64) { lstrcpynA(cache[count].key, key, sizeof(cache[count].key)); cache[count].text = text; count++; }
     LeaveCriticalSection(&lock);
     if (text) Log("locale: %s = \"%s\"", key, text);
     return text ? text : def;
@@ -6974,7 +6974,10 @@ static int       g_frSlotN = kFrSlots;                             // avatars ma
 struct FrImage { void** vt; void* avatar; void* border; int x, y, w, h; };   // the 40x40 picture: avatar + frame
 struct FrSlot  { int h; DWORD sidLo, sidHi; int avHandle; void* rgba; FrImage img; };
 struct FrList  { int h; int moreH; int total, populated; FrSlot s[kFrSlotsMax]; };
-static struct { int h; FrList list[2]; uint32_t app; DWORD sig; bool dirty; int count; uint32_t reqApp; int logLayout; } g_glf;   // list 0: playing now, 1: ever
+// list 0: playing now, 1: ever (groups: played previously), 2: played recently, 3: own it, 4: wishlisted
+enum { FRL_NOW, FRL_EVER, FRL_RECENT, FRL_OWNS, FRL_WISH, FRL_COUNT };
+static struct { int h; FrList list[FRL_COUNT]; uint32_t app; DWORD sig; bool dirty; int count; uint32_t reqApp; int logLayout; } g_glf;
+static bool g_frGroups;                                            // vgui_library_friends_groups
 static void* LibFrPanel() { return g_glf.h != -1 ? PHGet(&g_glf.h) : nullptr; }
 // the Screenshots section, see LibUpdateShots
 static const int kSsSlots = 8;                                     // 2020 kept the 8 newest
@@ -8224,6 +8227,118 @@ static void __fastcall LibFrList_PerformLayout(void* self, void* edx) {
     }
     ((void (__fastcall*)(void*, void*))g_glCls[LC_FRLIST].layoutOrig)(self, edx);
 }
+// ---- vgui_library_friends_groups (off by default; not in any client): the groups of the
+// community's "friends who play" page (steamcommunity.com/my/friendsthatplay/<appid>) in the
+// section - playing now, played in the last 2 weeks, played previously, have it in their
+// library, have it on their wishlist - from Player.GetFriendsGameplayInfo#1 { appid }, the
+// service the newer client's library uses (its response: your_info 1, in_game 2,
+// played_recently 3, played_ever 4, owns 5, in_wishlist 6 - each { fixed64 steamid 1,
+// minutes_played 2 (2 weeks), minutes_played_forever 3 }), sent through the client's own
+// IClientUnifiedMessages and picked up by the 2-second refresh. Each group is a row of its own
+// (the 2020 row: label, avatars, "+N"), stacked in that order under the header; the avatar
+// tooltips get a third line: 2 weeks / total hours (playing now, played recently), total hours
+// (played previously). Until the answer is there (or if the service fails) the section is the
+// 2020 one. Row labels: the newer client's texts (in its language), "own it" has none - English,
+// [locale] friends_owns / friends_owns_plural.
+struct FrGp { DWORD lo, hi; uint32_t recent, total; };
+static const int kFrGpMax = 250;
+static struct {
+    uint32_t app, reqApp; uint64_t h; DWORD sentAt, gotAt; bool have, failed;
+    int n[FRL_COUNT]; FrGp g[FRL_COUNT][kFrGpMax];
+} g_frg;
+static void* EmoUnifiedMessages();
+static void LibFrGroupsPoll(uint32_t appid) {
+    void* um = EmoUnifiedMessages();
+    if (!um) { if (!g_frg.failed) { g_frg.failed = true; Log("vgui-library: friends groups - the client's unified messages are not available, 2020 section kept"); } return; }
+    DWORD now = GetTickCount();
+    if (g_frg.h) {
+        uint32_t size = 0; int eres = 0;
+        if (((bool (__thiscall*)(void*, uint64_t, uint32_t*, int*))(*(void***)um)[1])(um, g_frg.h, &size, &eres)) {
+            BYTE* buf = size && size < 0x100000 ? (BYTE*)HeapAlloc(GetProcessHeap(), 0, size) : nullptr;
+            bool ok = eres == 1 && buf && ((bool (__thiscall*)(void*, uint64_t, void*, uint32_t, bool))(*(void***)um)[2])(um, g_frg.h, buf, size, false);
+            ((bool (__thiscall*)(void*, uint64_t))(*(void***)um)[3])(um, g_frg.h);
+            g_frg.h = 0;
+            if (ok) {
+                static const int kMap[7] = { -1, -1, FRL_NOW, FRL_RECENT, FRL_EVER, FRL_OWNS, FRL_WISH };   // response field -> list
+                for (int i = 0; i < FRL_COUNT; i++) g_frg.n[i] = 0;
+                PbR r = { buf, buf + size, true }; PbField f;
+                while (PbRNext(r, f)) {
+                    if (f.wt != 2 || f.num < 2 || f.num > 6) continue;
+                    int li = kMap[f.num];
+                    if (g_frg.n[li] >= kFrGpMax) continue;
+                    FrGp e = {};
+                    PbR q = PbSub(f); PbField g;
+                    while (PbRNext(q, g)) {
+                        if (g.num == 1 && g.wt == 1) { e.lo = (DWORD)g.v; e.hi = (DWORD)(g.v >> 32); }
+                        else if (g.num == 2 && g.wt == 0) e.recent = (uint32_t)g.v;
+                        else if (g.num == 3 && g.wt == 0) e.total = (uint32_t)g.v;
+                    }
+                    if (e.lo | e.hi) g_frg.g[li][g_frg.n[li]++] = e;
+                }
+                g_frg.app = g_frg.reqApp; g_frg.have = r.ok; g_frg.gotAt = now; g_glf.dirty = true;
+                Log("vgui-library: friends groups for %u - %d playing now, %d played recently, %d played previously, %d own it, %d wishlisted",
+                    g_frg.app, g_frg.n[FRL_NOW], g_frg.n[FRL_RECENT], g_frg.n[FRL_EVER], g_frg.n[FRL_OWNS], g_frg.n[FRL_WISH]);
+            } else Log("vgui-library: friends groups for %u - no answer (eresult %d), 2020 section kept", g_frg.reqApp, eres);
+            if (buf) HeapFree(GetProcessHeap(), 0, buf);
+        } else if (now - g_frg.sentAt > 30000) {                    // never answered
+            ((bool (__thiscall*)(void*, uint64_t))(*(void***)um)[3])(um, g_frg.h);
+            g_frg.h = 0;
+        }
+        if (g_frg.h) return;
+    }
+    // ask: for a newly selected game, and again every 2 minutes while it stays selected
+    if (appid && (g_frg.reqApp != appid || (g_frg.have && g_frg.app == appid && now - g_frg.gotAt > 120000) ||
+                  (!g_frg.have && now - g_frg.sentAt > 120000))) {
+        if (g_frg.reqApp != appid) { g_frg.have = false; g_frg.app = 0; }
+        BYTE body[16]; PbW w = { body, 0, sizeof(body) };
+        PbWTagVarint(w, 1, appid);
+        g_frg.h = ((uint64_t (__thiscall*)(void*, const char*, const void*, uint32_t, uint64_t))(*(void***)um)[0])
+                  (um, "Player.GetFriendsGameplayInfo#1", body, w.n, 0);
+        g_frg.reqApp = appid; g_frg.sentAt = now;
+    }
+}
+// "%1$s" / "%2$s" filled in
+static void FrFmt(char* out, int cap, const char* t, const char* a1, const char* a2) {
+    int k = 0;
+    for (const char* p = t; *p && k < cap - 1; ) {
+        if (p[0] == '%' && (p[1] == '1' || p[1] == '2') && p[2] == '$' && p[3] == 's') {
+            const char* a = p[1] == '1' ? a1 : a2;
+            for (; a && *a && k < cap - 1; a++) out[k++] = *a;
+            p += 4;
+        } else out[k++] = *p++;
+    }
+    out[k] = 0;
+}
+static void FrHours(char* out, uint32_t minutes) {                   // "%1$s hrs" with one decimal
+    uint32_t t = (minutes * 10 + 30) / 60;
+    char num[24]; wsprintfA(num, "%u.%u", t / 10, t % 10);
+    FrFmt(out, 64, LangStrFor(LS_Playtime_Hours, "playtime_hours", "%1$s hrs"), num, nullptr);
+}
+// the section's own layout places listplayingnow and listplayever; with the groups every row in
+// use is stacked from where the first one went, in the page's order
+static void __fastcall LibFr_PerformLayout(void* self, void* edx) {
+    ((void (__fastcall*)(void*, void*))g_glCls[LC_FRIENDS].layoutOrig)(self, edx);
+    if (!g_frGroups) return;
+    // where the section's layout puts its rows (gamespage_details_friends.layout: region body
+    // margin=10, the rows at y=25 in it, width=max, height=72) - taken from the section's own
+    // size and its header (the rows' own size is not reliable here: before the place layout has
+    // run they still have a new panel's 64 x 24)
+    int sw, sh; PanelGetSize(self, &sw, &sh);
+    int x = 10, y = 10;
+    if (void* hl = Child(self, "headerlabel", 0)) { int hx, hy; PanelGetPos(hl, &hx, &hy); if (hx >= 0 && hx < sw / 2) { x = hx; y = hy; } }
+    y += 25;
+    int w = sw - 2 * x, hRow = 72;
+    if (w <= 0) return;
+    static const int kOrder[FRL_COUNT] = { FRL_NOW, FRL_RECENT, FRL_EVER, FRL_OWNS, FRL_WISH };
+    for (int k = 0; k < FRL_COUNT; k++)
+        if (void* lp = g_glf.list[kOrder[k]].h != -1 ? PHGet(&g_glf.list[kOrder[k]].h) : nullptr)
+            if (PanelIsVisible(lp)) {
+                int cx, cy, c, d; PanelGetPos(lp, &cx, &cy); PanelGetSize(lp, &c, &d);
+                if (cx != x || cy != y) ((SetInt2_t)UiF(F_PanelSetPos))(lp, x, y);
+                if (c != w || d != hRow) ((SetInt2_t)UiF(F_PanelSetSize))(lp, w, hRow);
+                y += hRow;
+            }
+}
 static void LibFrBuild(void* page) {
     g_glf.h = -1; g_glf.app = 0; g_glf.sig = 0; g_glf.dirty = false; g_glf.count = 0; g_glf.reqApp = 0;
     for (auto& l : g_glf.list) { l.h = l.moreH = -1; l.total = l.populated = 0; for (auto& sl : l.s) { sl.h = -1; sl.sidLo = sl.sidHi = 0; sl.avHandle = 0; } }
@@ -8238,8 +8353,8 @@ static void LibFrBuild(void* page) {
     void* f = LibNewPanel(LC_FRIENDS, page, "friendsdetails", nullptr);
     if (!f) return;
     ((SetBool_t)VSLOT(f, VT_PanelSetVisible))(f, false);
-    static const char* const kNames[2] = { "listplayingnow", "listplayever" };
-    for (int li = 0; li < 2; li++) {
+    static const char* const kNames[FRL_COUNT] = { "listplayingnow", "listplayever", "listplayedrecently", "listowns", "listwishlist" };
+    for (int li = 0; li < (g_frGroups ? FRL_COUNT : 2); li++) {
         FrList& l = g_glf.list[li];
         void* lp = LibNewPanel(LC_FRLIST, f, kNames[li], nullptr);
         if (!lp) return;
@@ -8295,7 +8410,7 @@ static bool LibFrSetAvatar(FrSlot& sl, const FrFriend& fr, void* utils, void* su
 // title line any more, so the name is the first line of its text and the status the second.
 static const int FR_PersonaName = 0x34;
 static bool g_frTipOk;
-static void LibFrSetTooltip(FrSlot& sl, const FrFriend& f, void* fr, void* lp) {
+static void LibFrSetTooltip(FrSlot& sl, const FrFriend& f, void* fr, void* lp, const char* third = nullptr) {
     void* av = sl.h != -1 ? PHGet(&sl.h) : nullptr;
     if (!g_frTipOk || !av || !fr || !lp) return;
     static const char* const kState[] = { "#Friends_offline", "#Friends_online", "#Friends_busy", "#Friends_away",
@@ -8311,9 +8426,123 @@ static void LibFrSetTooltip(FrSlot& sl, const FrFriend& f, void* fr, void* lp) {
     } else if (!f.inGame && f.state >= 0 && f.state < 8) {
         WelLocalize(lp, kState[f.state], status, sizeof(status));
     }
-    wsprintfA(text, "%.255s%s%.500s", name ? name : "", status[0] ? "\n" : "", status);
+    wsprintfA(text, "%.255s%s%.400s%s%.100s", name ? name : "", status[0] ? "\n" : "", status,
+              third && third[0] ? "\n" : "", third ? third : "");
     if (void* tt = ((void* (__thiscall*)(void*))(g_uiBase + RVA_UI_GetTooltip))(av))
         ((void (__thiscall*)(void*, const char*, int))(g_uiBase + RVA_UI_TooltipSetText))(tt, text, 0);
+}
+static bool LibUpdateFriendGroups(void* f, void* app, uint32_t appid, void* fr) {
+    // the friends' current state (avatar, online / in game) from the client, as the 2020 rows.
+    // "Playing now" follows the client, not the service (whose in_game list is often empty or a
+    // little behind): a friend the client sees in this game goes there from whichever group the
+    // service put them in, one the service still lists there but who has left goes to "played
+    // recently", and a friend in the game whom the service did not list at all (the client's own
+    // friends-who-play list) is added there without playtime.
+    static FrFriend fl[FRL_COUNT][kFrGpMax];
+    static FrGp gp[FRL_COUNT][kFrGpMax];
+    int en[FRL_COUNT] = {};
+    DWORD sig = 2166136261u ^ 0x5A;
+    auto mix = [&](DWORD v) { sig = (sig ^ v) * 16777619u; };
+    auto state = [&](DWORD lo, DWORD hi, FrFriend& x) {
+        BYTE info[64] = {};
+        x.lo = lo; x.hi = hi;
+        x.inGame = ((bool (__thiscall*)(void*, DWORD, DWORD, void*))VSLOT(fr, FR_GamePlayed))(fr, lo, hi, info);
+        x.game = x.inGame ? *(DWORD*)info & 0xFFFFFF : 0;
+        x.here = x.inGame && x.game == (appid & 0xFFFFFF);
+        x.state = ((int (__thiscall*)(void*, DWORD, DWORD))VSLOT(fr, FR_PersonaState))(fr, lo, hi);
+        x.av = ((int (__thiscall*)(void*, DWORD, DWORD))VSLOT(fr, FR_SmallAvatar))(fr, lo, hi);
+    };
+    auto put = [&](int li, const FrFriend& x, const FrGp& e) {
+        if (en[li] >= kFrGpMax) return;
+        fl[li][en[li]] = x; gp[li][en[li]] = e; en[li]++;
+        mix(li); mix(x.lo); mix(x.hi); mix((x.inGame ? 1 : 0) | (x.state << 4)); mix((DWORD)x.av); mix(x.game); mix(e.recent); mix(e.total);
+    };
+    for (int li = 0; li < FRL_COUNT; li++)
+        for (int i = 0; i < g_frg.n[li]; i++) {
+            const FrGp& e = g_frg.g[li][i];
+            FrFriend x; state(e.lo, e.hi, x);
+            put(x.here ? FRL_NOW : li == FRL_NOW ? FRL_RECENT : li, x, e);
+        }
+    int cnt = ((int (__thiscall*)(void*, unsigned long long))VSLOT(fr, FR_CountWhoPlay))(fr, appid & 0xFFFFFF);
+    for (int i = 0; i < cnt && i < 250; i++) {
+        DWORD sid[2] = { 0, 0 };
+        ((void* (__thiscall*)(void*, DWORD*, int, DWORD, DWORD))VSLOT(fr, FR_WhoPlays))(fr, sid, i, appid & 0xFFFFFF, 0);
+        bool known = false;
+        for (int li = 0; li < FRL_COUNT && !known; li++)
+            for (int k = 0; k < en[li]; k++) if (fl[li][k].lo == sid[0] && fl[li][k].hi == sid[1]) { known = true; break; }
+        if (known) continue;
+        FrFriend x; state(sid[0], sid[1], x);
+        if (x.here) { FrGp e = { sid[0], sid[1], 0, 0 }; put(FRL_NOW, x, e); }
+    }
+    int total = 0;
+    for (int li = 0; li < FRL_COUNT; li++) total += en[li];
+    bool on = total > 0;
+    if (PanelIsVisible(f) != on) ((SetBool_t)VSLOT(f, VT_PanelSetVisible))(f, on);
+    if (!on) { g_glf.app = 0; g_glf.count = 0; return false; }
+    g_glf.count = total;
+    if (appid == g_glf.app && sig == g_glf.sig && !g_glf.dirty) return true;
+    g_glf.app = appid; g_glf.sig = sig; g_glf.dirty = false;
+    bool isApp = AppFlag(app, APP_IsApp);
+    const char* nm = ((const char* (__thiscall*)(void*))VSLOT(app, APP_Name))(app);
+    SetCtlString(f, "viewall", isApp ? "#steam_viewallfriendsapplication" : "#steam_viewallfriends");
+    void* utils = UiGlobal(RVA_UI_GetClientUtils);
+    void* surf = UiGlobal(RVA_UI_SurfaceGetter);
+    static char one[512], many[512], buf[512], num[16], third[160], h1[64], h2[64];
+    g_frWhy[0] = 0;
+    for (int li = 0; li < FRL_COUNT; li++) {
+        void* lp = g_glf.list[li].h != -1 ? PHGet(&g_glf.list[li].h) : nullptr;
+        if (!lp) continue;
+        FrList& l = g_glf.list[li];
+        int n = en[li];
+        ((SetDialogVar_t)UiF(F_SetDialogVar))(lp, "gamename", nm ? nm : "");
+        wsprintfA(num, "%d", n);
+        if (li == FRL_NOW) {                                        // the 2023 client's own wording, as the 2020 row
+            ((void (__thiscall*)(void*, const char*, int))VSLOT(lp, EP_SetDialogVarInt))(lp, "friendsplayingnow", n);
+            WelLocalize(lp, isApp ? "#steam_friendplayingnowapplication" : "#steam_friendplayingnow", one, sizeof(one));
+            WelLocalize(lp, isApp ? "#steam_friendsplayingnowapplication" : "#steam_friendsplayingnow", many, sizeof(many));
+        } else {
+            const char *t1 = "", *t2 = "";
+            if (li == FRL_RECENT) { t1 = LangStrFor(LS_AppDetails_FriendsPlayedRecently, "friends_played_recently", "%1$s friend has played recently");
+                                    t2 = LangStrFor(LS_AppDetails_FriendsPlayedRecently_Plural, "friends_played_recently_plural", "%1$s friends have played recently"); }
+            if (li == FRL_EVER)   { t1 = LangStrFor(LS_AppDetails_FriendsPlayed, "friends_played", "%1$s friend has played previously");
+                                    t2 = LangStrFor(LS_AppDetails_FriendsPlayed_Plural, "friends_played_plural", "%1$s friends have played previously"); }
+            if (li == FRL_OWNS)   { t1 = Loc("friends_owns", "%1$s friend has %2$s in their library");
+                                    t2 = Loc("friends_owns_plural", "%1$s friends have %2$s in their library"); }
+            if (li == FRL_WISH)   { t1 = LangStrFor(LS_AppDetails_FriendsWishlisted, "friends_wishlisted", "%1$s friend has %2$s on their wishlist");
+                                    t2 = LangStrFor(LS_AppDetails_FriendsWishlisted_Plural, "friends_wishlisted_plural", "%1$s friends have %2$s on their wishlist"); }
+            FrFmt(one, sizeof(one), t1, num, nm ? nm : "");
+            FrFmt(many, sizeof(many), t2, num, nm ? nm : "");
+        }
+        SetCtlString(lp, "infolabelsingular", one);
+        SetCtlString(lp, "infolabelplural", many);
+        ShowCtl(lp, "infolabelplural", n > 1);
+        ShowCtl(lp, "infolabelsingular", n <= 1);
+        ((SetBool_t)VSLOT(lp, VT_PanelSetVisible))(lp, n > 0);
+        // in game first, then online, then offline (stable), as the 2020 rows
+        static FrFriend ord[kFrGpMax]; static int src[kFrGpMax]; int m = 0;
+        for (int rank = 0; rank < 3; rank++)
+            for (int i = 0; i < n; i++)
+                if ((fl[li][i].inGame ? 0 : fl[li][i].state ? 1 : 2) == rank) { ord[m] = fl[li][i]; src[m] = i; m++; }
+        l.total = n; l.populated = 0;
+        for (int i = 0; i < m && l.populated < g_frSlotN; i++)
+            if (LibFrSetAvatar(l.s[l.populated], ord[i], utils, surf)) {
+                const FrGp& e = gp[li][src[i]];
+                third[0] = 0;
+                if ((li == FRL_NOW || li == FRL_RECENT) && (e.recent || e.total)) { FrHours(h1, e.recent); FrHours(h2, e.total); wsprintfA(third, "%s / %s", h1, h2); }
+                else if (li == FRL_EVER) FrHours(third, e.total);
+                LibFrSetTooltip(l.s[l.populated], ord[i], fr, lp, third);
+                l.populated++;
+            }
+        for (int i = l.populated; i < g_frSlotN; i++) { l.s[i].sidLo = l.s[i].sidHi = 0; l.s[i].img.avatar = nullptr; }
+        ((Invalidate_t)VSLOT(lp, VT_InvalidateLayout))(lp, false, false, false);
+    }
+    Log("vgui-library: friends groups shown for %u - avatars %d / %d / %d / %d / %d (now / recent / previously / own / wishlist)%s%s", appid,
+        g_glf.list[FRL_NOW].populated, g_glf.list[FRL_RECENT].populated, g_glf.list[FRL_EVER].populated, g_glf.list[FRL_OWNS].populated,
+        g_glf.list[FRL_WISH].populated, g_frWhy[0] ? "; first left out: " : "", g_frWhy);
+    g_glf.logLayout = 2;
+    ((Invalidate_t)VSLOT(f, VT_InvalidateLayout))(f, false, false, false);
+    if (void* page = LibPagePanel()) ((Invalidate_t)VSLOT(page, VT_InvalidateLayout))(page, false, false, false);
+    return true;
 }
 // returns whether the section is shown
 static bool LibUpdateFriends(void* app, uint32_t appid) {
@@ -8330,6 +8559,12 @@ static bool LibUpdateFriends(void* app, uint32_t appid) {
     }
     if (!known) g_glf.reqApp = 0;
     int count = (known && fr) ? ((int (__thiscall*)(void*, unsigned long long))VSLOT(fr, FR_CountWhoPlay))(fr, appid & 0xFFFFFF) : 0;
+    if (g_frGroups && known && fr) {
+        LibFrGroupsPoll(appid);
+        if (g_frg.have && g_frg.app == appid && g_glf.list[FRL_WISH].h != -1) return LibUpdateFriendGroups(f, app, appid, fr);
+    }
+    for (int li = 2; li < FRL_COUNT; li++)                         // (the 2020 section: two rows only)
+        if (void* lp = g_glf.list[li].h != -1 ? PHGet(&g_glf.list[li].h) : nullptr) if (PanelIsVisible(lp)) ((SetBool_t)VSLOT(lp, VT_PanelSetVisible))(lp, false);
     bool on = count >= 1;
     if (PanelIsVisible(f) != on) ((SetBool_t)VSLOT(f, VT_PanelSetVisible))(f, on);
     if (!on) { g_glf.app = 0; g_glf.count = 0; return false; }
@@ -14140,6 +14375,7 @@ static void ArmVguiLibrary(BYTE* base) {
                 vt[VT_ApplyScheme / 4] = (void*)&LibRent_ApplyScheme;   // (same base as Welcome's)
             } else if (i == LC_FRIENDS) {
                 g_glCls[i].sizeOrig = vt[VT_GetContentSize / 4];  vt[VT_GetContentSize / 4] = (void*)&LibFr_GetContentSize;
+                g_glCls[i].layoutOrig = vt[VT_PerformLayout / 4]; vt[VT_PerformLayout / 4] = (void*)&LibFr_PerformLayout;
                 g_libFrCmdOrig = vt[VT_OnCommand / 4];            vt[VT_OnCommand / 4] = (void*)&LibFr_OnCommand;
                 vt[VT_ApplyScheme / 4] = (void*)&LibFr_ApplyScheme;
             } else if (i == LC_NONSTEAM) {
@@ -14402,6 +14638,8 @@ static void SetupVguiDownloads() {
     g_libAchProgress = Cfg(L"vgui_library_achievement_progress", 0) != 0;
     g_achSlotN = Cfg(L"vgui_library_achievements_fill", 0) != 0 ? kAchSlotsMax : kAchSlots;
     g_frSlotN = Cfg(L"vgui_library_friends_fill", 0) != 0 ? kFrSlotsMax : kFrSlots;
+    g_frGroups = Cfg(L"vgui_library_friends_groups", 0) != 0;
+    if (g_frGroups) Log("vgui-library: friends - the groups of the friends-who-play page (now / recent / previously / own it / wishlist), playtime in the tooltips");
     if (g_frSlotN != kFrSlots) Log("vgui-library: friends - as many avatars as fit in each row (up to %d; 2020: %d)", kFrSlotsMax, kFrSlots);
     g_gvKeepHeaders = Cfg(L"vgui_grid_keep_headers", 1) != 0;
     g_gvCacheMb = Cfg(L"vgui_grid_cache_mb", 64);
