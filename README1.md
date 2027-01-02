@@ -71,7 +71,7 @@ Options marked "NOT in the original client" add something no Valve client had; t
 
 - Game and Workshop rows in sections with collapse arrows, scroll bar, header values, Network / Disk graph, Pause / Resume, row buttons
 
-- Row art fallback through Windows (vgui_downloads_art_fallback=1); newer games' art from the store art host (confirmed), the whole 231x87 capsule shown (vgui_downloads_full_capsule=1, confirmed), 2x capsules scaled down and the CDN's grey stand-in replaced (untested)
+- Row art fallback through Windows (vgui_downloads_art_fallback=1); newer games' art from the store art host (confirmed), the whole 231x87 capsule shown (vgui_downloads_full_capsule=1, confirmed), 2x capsules scaled down, the CDN's grey stand-in replaced and apps with no capsule given their Grid view header (untested)
 
 - Library strip above the page (vgui_downloads_library_strip=1)
 
@@ -128,6 +128,8 @@ Options marked "NOT in the original client" add something no Valve client had; t
 - Snooze as a status you can pick, after Away, in the VGui Friends menus and the overlay (vgui_friends_snooze=0, overlay_friends_snooze=1)
 
 - Taskbar list choices: Snooze, Looking to Play, Looking to Trade, Busy; Console optional; recent games on/off and count (vgui_jumplist_options=0)
+
+- The main window's menus in a global menu bar, for the "Taskbar Menu Bar" Windhawk mod (vgui_global_menu=0, with -vgui). Untested
 
 - Steam Replay (the newer client's "Year in Review" entry) at the end of the \<profile name> menu (vgui_profile_year_in_review=0)
 
@@ -720,6 +722,16 @@ stage 2 (this build)  game rows: one CAppDownloadPanel per item in the client's 
                       - newer games: the client's CDN answers a missing capsule with a
                         small blank grey stand-in (200, under 4 KB). With the switch on
                         that picture is taken off again and the store art host is asked.
+                      - an app with no capsule anywhere (Steamworks Common
+                        Redistributables, some tools: 404 everywhere, and no other file
+                        in its app info): with the switch on it gets the picture the Grid
+                        view shows for it - the header the client keeps in
+                        appcache\librarycache\<appid>_header.jpg, else <appid>/header.jpg
+                        (or the app info's common/header_image) from the client's CDN -
+                        scaled to 231 wide and cut to the row's 87 rows, keeping the
+                        middle. Log: "- trying the header picture the library's grid
+                        shows", "- the library's cached header picture (WxH) used",
+                        "(header picture, client CDN)". (untested)
                       - art uploaded since 2024 is twice the size (462x174); the row
                         draws its picture 1:1, so only the top-left quarter showed. With
                         the switch on, a picture bigger than 231x87 is decoded again by

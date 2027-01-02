@@ -5464,6 +5464,15 @@ static void DlArtFit(int* pw, int* ph) {
     CopyMemory(g_artRgba, g_artSmall, (size_t)nw * nh * 4);
     *pw = nw; *ph = nh;
 }
+// a header picture (460x215 -> 231x108 after DlArtFit) is taller than the row's 87: its middle
+// 87 rows are kept, as the grid's tiles keep the middle of theirs
+static void DlArtCropMiddle(int w, int* ph) {
+    int h = *ph;
+    if (h <= kRowArtH) return;
+    int top = (h - kRowArtH) / 2;
+    MoveMemory(g_artRgba, g_artRgba + (size_t)top * w * 4, (size_t)kRowArtH * w * 4);
+    *ph = kRowArtH;
+}
 // vgui_downloads_full_capsule (on): appdownloadpanel.layout places the picture at 192x85, but
 // the row asks for capsule_231x87 and draws it 1:1, so the right 39 pixels (and 2 rows) were cut
 // off. After the row's own layout the picture panel (and the Workshop banner under it) gets the
@@ -5534,7 +5543,7 @@ static void __fastcall DlRow_ArtDone(BYTE* row, void* edx, BYTE* res, bool ioFai
     if (r && r->answers < 255) r->answers++;
     Log("vgui-downloads: art for app %u - answer: %s, HTTP %d, %u bytes%s%s%s -> %s", appid,
         ioFail ? "I/O failure" : (res && res[0x10]) ? "request ok" : "request failed", status, size,
-        got ? ", " : size ? ", body not readable" : "", got ? what : "", (r && r->art == 2) ? " (store art host)" : (r && r->art == 4) ? " (hashed name, client CDN)" : "",
+        got ? ", " : size ? ", body not readable" : "", got ? what : "", (r && r->art == 2) ? " (store art host)" : (r && r->art == 4) ? " (hashed name, client CDN)" : (r && r->art == 6) ? " (header picture, client CDN)" : "",
         (img && img != before) ? "picture made" : img ? "picture unchanged" : "NO picture");
     if (img && img != before && Readable(img))
         Log("vgui-downloads: art for app %u - picture is %dx%d, texture %d", appid, *(int*)(img + 0x14), *(int*)(img + 0x18), *(int*)(img + 8));
@@ -5554,24 +5563,26 @@ static void __fastcall DlRow_ArtDone(BYTE* row, void* edx, BYTE* res, bool ioFai
         if (!DlArtDecode(body, size, &w, &h)) Log("vgui-downloads: art for app %u - Windows could not read it either, left without a picture", appid);
         else {
             DlArtFit(&w, &h);
+            if (r && r->art == 6) DlArtCropMiddle(w, &h);
             if (DlArtSet(row, w, h)) Log("vgui-downloads: art for app %u - read by Windows instead: picture %dx%d set", appid, w, h);
         }
     }
     else if (ok && img && img != before && got && g_dlArtFallback && g_dlArtDecodeOk && Readable(img) &&
-             (*(int*)(img + 0x14) > kRowArtW || *(int*)(img + 0x18) > kRowArtH)) {
+             (*(int*)(img + 0x14) > kRowArtW || *(int*)(img + 0x18) > kRowArtH || (r && r->art == 6))) {
         // Since 2024 Valve's small capsules are uploaded at twice the size (462x174); the row draws
         // its picture 1:1, so only the top-left quarter showed. Scaled down to the row's 231x87.
         int w = 0, h = 0, ow = *(int*)(img + 0x14), oh = *(int*)(img + 0x18);
         void* surf = UiGlobal(RVA_UI_SurfaceGetter);
         if (surf && DlArtDecode(body, size, &w, &h)) {
             DlArtFit(&w, &h);
+            if (r && r->art == 6) DlArtCropMiddle(w, &h);
             ((void (__thiscall*)(void*, int, const BYTE*, int, int, int))VSLOT(surf, SURF_SetTextureRGBA))(surf, *(int*)(img + 8), g_artRgba, w, h, 0);
             *(int*)(img + 0x14) = w; *(int*)(img + 0x18) = h;
             Log("vgui-downloads: art for app %u - picture %dx%d scaled to %dx%d", appid, ow, oh, w, h);
         }
     }
-    if (ok || (r && r->art == 4)) return;
-    if (r && g_dlArtFallback && (r->art == 0 || r->art == 2)) r->art++;   // sent from the next sync, not from inside the callback
+    if (ok || (r && r->art == 6)) return;
+    if (r && g_dlArtFallback && (r->art == 0 || r->art == 2 || r->art == 4)) r->art++;   // sent from the next sync, not from inside the callback
 }
 static void DlArtWrap(BYTE* row, uint32_t appid) {
     BYTE* cr = row + kRowArtCall;
@@ -5597,39 +5608,72 @@ static void DlArtReport(BYTE* row, DlRow& r) {
 // (shared.akamai.steamstatic.com/store_item_assets/steam/apps/<appid>/<file>) - newer games'
 // art (and re-uploaded art) is only there, under a hashed folder the app info names
 // ("common/small_capsule/english", e.g. "<hash>/capsule_231x87.jpg"); 2. the client's own CDN with
-// that hashed name (as before), if the app info names one.
+// that hashed name (as before), if the app info names one; 3. for an app with no capsule at all
+// (Steamworks Common Redistributables, tools), the picture the library's grid shows: the client's
+// copy in appcache\librarycache\<appid>_header.jpg, or else header.jpg from the client's CDN
+// (the app info's "common/header_image/english" if it names a hashed one) - scaled to the row's
+// width, its middle 87 rows kept. Returns the attempt it went on with (0: none).
 static const char kStoreAssetsApps[] = "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps";
-static void DlArtFallback(BYTE* row, uint32_t appid, int attempt) {
+static bool DlArtFromLibraryCache(BYTE* row, uint32_t appid) {
+    if (!g_dlArtDecodeOk) return false;
+    WCHAR path[MAX_PATH + 64];
+    lstrcpynW(path, g_dir, MAX_PATH);
+    WCHAR tail[64]; wsprintfW(tail, L"appcache\\librarycache\\%u_header.jpg", appid);
+    lstrcatW(path, tail);
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    DWORD size = GetFileSize(f, nullptr), got = 0;
+    BYTE* buf = size > 50 && size <= 4 * 1024 * 1024 ? (BYTE*)HeapAlloc(GetProcessHeap(), 0, size) : nullptr;   // (over 50 bytes, as the grid asks)
+    bool read = buf && ReadFile(f, buf, size, &got, nullptr) && got == size;
+    CloseHandle(f);
+    int w = 0, h = 0;
+    bool ok = read && DlArtDecode(buf, size, &w, &h);
+    if (buf) HeapFree(GetProcessHeap(), 0, buf);
+    if (!ok) { Log("vgui-downloads: art for app %u - the library's cached header picture could not be read", appid); return false; }
+    int ow = w, oh = h;
+    DlArtFit(&w, &h);
+    DlArtCropMiddle(w, &h);
+    if (!DlArtSet(row, w, h)) return false;
+    Log("vgui-downloads: art for app %u - the library's cached header picture (%dx%d) used: picture %dx%d set", appid, ow, oh, w, h);
+    return true;
+}
+static int DlArtFallback(BYTE* row, uint32_t appid, int attempt) {
     static char name[200];
     AppStr(appid, "common/small_capsule/english", name, sizeof(name));
     bool hashed = name[0] && lstrcmpiA(name, "capsule_231x87.jpg") != 0;
     if (!name[0]) lstrcpyA(name, "capsule_231x87.jpg");
     if (attempt == 2 && !hashed) {
-        Log("vgui-downloads: art for app %u - the app info names no other file, left without art", appid); return;
+        Log("vgui-downloads: art for app %u - the app info names no other capsule file - trying the header picture the library's grid shows", appid);
+        attempt = 3;
+    }
+    if (attempt == 3) {
+        if (DlArtFromLibraryCache(row, appid)) return 3;
+        AppStr(appid, "common/header_image/english", name, sizeof(name));
+        if (!name[0]) lstrcpyA(name, "header.jpg");
     }
     for (const char* c = name; *c; c++) {
         bool fine = (*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') || (*c >= '0' && *c <= '9') ||
                     *c == '_' || *c == '-' || *c == '/' || (*c == '.' && c[1] != '.');
-        if (!fine) { Log("vgui-downloads: art for app %u - unexpected file name in the app info, left alone", appid); return; }
+        if (!fine) { Log("vgui-downloads: art for app %u - unexpected file name in the app info, left alone", appid); return 0; }
     }
     void* utils = UiGlobal(RVA_UI_UtilsGetter);
     void* http  = UiGlobal(RVA_UI_HttpGetter);
-    if (!utils || !http) return;
+    if (!utils || !http) return 0;
     int rc = ((RetInt_t)VSLOT(utils, 0x98))(utils);                  // as the row's constructor picks the CDN
     int realm = (rc == 7 || rc == 8) ? 2 : 1;
     int universe = ((RetInt_t)VSLOT(utils, 0x18))(utils);
     const char* base = attempt == 1 ? kStoreAssetsApps
                                     : ((const char* (__cdecl*)(int, int))(g_uiBase + RVA_UI_CdnAppsBase))(universe, realm);
-    if (!base || !base[0] || lstrlenA(base) > 200) return;
+    if (!base || !base[0] || lstrlenA(base) > 200) return 0;
     static char url[512];
     wsprintfA(url, "%s/%u/%s", base, appid, name);
     uint32_t req = ((uint32_t (__thiscall*)(void*, int, const char*))VSLOT(http, 0x00))(http, 1 /*GET*/, url);
-    if (!req) return;
+    if (!req) return 0;
     ((void (__thiscall*)(void*, uint32_t, uint32_t, uint32_t))VSLOT(http, 0x04))(http, req, appid, 0);
     DWORD call[2] = { 0, 0 };
     if (!((bool (__thiscall*)(void*, uint32_t, DWORD*))VSLOT(http, 0x14))(http, req, call)) {
         ((void (__thiscall*)(void*, uint32_t))VSLOT(http, 0x3C))(http, req);
-        Log("vgui-downloads: art for app %u - could not send the second request", appid); return;
+        Log("vgui-downloads: art for app %u - could not send the second request", appid); return 0;
     }
     BYTE* cr = row + kRowArtCall;                                    // the row's CCallResult, set up as its constructor does
     DWORD* h = (DWORD*)(cr + 0x10);
@@ -5640,6 +5684,7 @@ static void DlArtFallback(BYTE* row, uint32_t appid, int attempt) {
     *(DWORD*)(cr + 0x24) = 0; *(DWORD*)(cr + 0x28) = 0;
     if (call[0] | call[1]) ((void (__cdecl*)(void*, DWORD, DWORD))(g_uiBase + RVA_UI_CallResultSet))(cr, call[0], call[1]);
     Log("vgui-downloads: art for app %u - trying %s", appid, url);
+    return attempt;
 }
 
 // --- Workshop rows (2020 CAppSubscriptionsDownloadPanel) -------------------------------
@@ -6200,7 +6245,11 @@ static void DlSync() {
             else                         ((NoArg_t)(g_uiBase + RVA_UI_RowSetPaused))(row);     // "Update Required" + Download Now
         }
         if (row && st == DL_DOWNLOADING) ((NoArg_t)VSLOT(row, VT_OnTick))(row);   // rate / progress / time remaining
-        if (row && (r.art == 1 || r.art == 3)) { r.art++; DlArtFallback((BYTE*)row, r.appid, r.art == 2 ? 1 : 2); }
+        if (row && (r.art == 1 || r.art == 3 || r.art == 5)) {
+            int want = r.art == 1 ? 1 : r.art == 3 ? 2 : 3;
+            int went = DlArtFallback((BYTE*)row, r.appid, want);
+            r.art = went == 3 ? 6 : r.art + 1;                        // (no other capsule: straight to the header picture)
+        }
         if (row && !r.told && GetTickCount() - r.born >= 8000) { r.told = 1; DlArtReport((BYTE*)row, r); }
         next[nn++] = r;
     }
@@ -16203,6 +16252,7 @@ static const DWORD FUI_RVA_SetCheckable = 0x1DC620;
 static const DWORD FUI_RVA_SetChecked   = 0x1DC670;
 static LONG g_doneFriendsUI;
 static bool g_fuiInvisible;
+static bool g_gmOn;               // vgui_global_menu (ArmGlobalMenu, GmRegister)
 
 static bool g_fuiHideWebTips;     // vgui_friends_hide_web_popups (ArmFriendsWebTips)
 static void SetupVguiFriendsInvisible() {
@@ -16212,6 +16262,8 @@ static void SetupVguiFriendsInvisible() {
     g_jlStatuses = g_isSteam && Cfg(L"vgui_jumplist_options", Cfg(L"vgui_jumplist_statuses", 0)) != 0;   // (old name from 2026.12.22.2)
     if (g_fuiInvisible) Log("vgui-friends-invisible: requested");
     if (g_fuiSnooze) Log("vgui-friends-snooze: requested");
+    g_gmOn = g_isSteam && Cfg(L"vgui_global_menu", 0) != 0;
+    if (g_gmOn) Log("vgui-global-menu: requested");
     // the overlay's Friends window is the same friendsui.dll, in GameOverlayUI.exe
     if (g_isSteam) g_overlayInject = (g_fuiInvisible && Cfg(L"overlay_friends_invisible", 1) != 0) ||
                                      (g_fuiSnooze && Cfg(L"overlay_friends_snooze", 1) != 0);
@@ -16583,6 +16635,7 @@ extern "C" __attribute__((naked)) void MenuKvStub() {
         "jmpl *g_snzKvNew\n\t");
 }
 
+static void GmRegister(void* dlg, BYTE* mb);
 static void __cdecl FriendsMenuUpd_Hook(void* dlg, BYTE* mb) {
     g_fmUpdOrig(dlg, mb);
     if (!mb) return;
@@ -16599,6 +16652,7 @@ static void __cdecl FriendsMenuUpd_Hook(void* dlg, BYTE* mb) {
         }
     }
     if (g_fuiInvisible) LogFriendsMenu(mb);
+    if (g_gmOn) GmRegister(dlg, mb);
 }
 
 static void ArmMenuSnooze(BYTE* base) {
@@ -17803,9 +17857,399 @@ static void ArmHtmlFirstLoad(BYTE* base) {
     if (!ok) g_eulaCss = false;
 }
 
+// --- vgui_global_menu: the main window's menus in a global menu bar ----------------------
+// The "Taskbar Menu Bar" Windhawk mod (in explorer.exe) shows the active window's Win32 menu:
+// GetMenu, or - for a window without one - the HMENU in its "TaskbarMenuBar.HiddenMenu"
+// property. VGui draws its own menu bar, so the root dialogs (regular and mini) get a Win32
+// copy of theirs in that property. It is never set with SetMenu: the window stays as it is.
+// The bar then deals with the window as with any program that has a classic menu:
+//   WM_INITMENU (the top menu)         the top level is brought up to date
+//   WM_INITMENUPOPUP (one of ours)     that menu is filled from the VGui Menu as it is now:
+//                                      visible items in order, their text (Label::GetText),
+//                                      enabled or not, check marks, Dividers (never two in a
+//                                      row, none at the ends), cascading menus
+//   WM_COMMAND (ids 4000h-47FFh)       MenuItem::FireActionSignal (slot 29Ch), which is what a
+//                                      click does: its shellcmd / command goes through the menu
+//                                      bar as usual (and through sc_ext's own menu hooks)
+// This SteamUI's layouts: MenuBar buttons +D0h (count +DCh), MenuButton::GetMenu slot 2D4h;
+// Menu items in a CUtlLinkedList at +E8h (12-byte elements, next +8), head +F4h; Dividers as
+// the position of the item they follow, ints at +138h (count +144h); MenuItem: cascading menu
+// PHandle +14Ch, checkable +150h, checked +151h. The window: IPanel::Plat (slot E4h), whose
+// first field is the HWND, accepted only as a top-level window of this (the VGui) thread;
+// otherwise the thread's vguiPopupWindow with the dialog's position and size.
+// The mod, when its settings change or it stops, attaches what it found in the property with
+// SetMenu. The menu is kept attached to a hidden window of our own so that this can fail; if it
+// does not, the menu is taken off the window again at once (and the property put back).
+static const DWORD RVA_UI_MenuItemFire = 0x85B630, RVA_UI_LabelGetTextW = 0x7CEF40, RVA_UI_PanelIsEnabled = 0x7C3880,
+                   RVA_UI_MenuItemVtbl2 = 0xB85988;
+static const int   IP_Plat = 0xE4, LBL_GetTextW = 0x210, MI_FireActionSignal = 0x29C, MBTN_GetMenu = 0x2D4;
+static const int   kMbBtns = 0xD0, kMbBtnCount = 0xDC, kMnList = 0xE8, kMnHead = 0xF4, kMnSeps = 0x138, kMnSepCount = 0x144,
+                   kMiCascade = 0x14C, kMiCheckable = 0x150, kMiChecked = 0x151;
+static const WCHAR kGmProp[] = L"TaskbarMenuBar.HiddenMenu";
+static const UINT  kGmFirstId = 0x4000, kGmIds = 0x800;
+static const UINT_PTR kGmTimer = 0x5C3E;
+static const int   kGmDepth = 4, kGmBtns = 16, kGmSubs = 48;
+
+struct GmPath { int n; WORD i[kGmDepth + 1]; };       // [0] the menu bar button, then item list indices
+struct GmSub  { HMENU h; GmPath path; };
+struct GmWin  {
+    void* dlg; BYTE* mb; void* dlgVt; void* mbVt;
+    HWND hwnd, holder; LONG_PTR orig; bool uni, bound, attachedLogged;
+    HMENU top, btnMenu[kGmBtns];
+    GmSub subs[kGmSubs]; int nsubs;
+    WCHAR sig[1200];
+    int tries;
+};
+struct GmId { GmWin* w; GmPath p; DWORD hash; };
+static GmWin    g_gm[4];
+static GmId     g_gmIds[kGmIds];
+static int      g_gmNIds;
+static UINT     g_gmFixMsg;
+static UINT_PTR g_gmRetryTimer;
+
+static DWORD GmHash(const WCHAR* t) { DWORD h = 2166136261u; for (; *t; t++) h = (h ^ *t) * 16777619u; return h; }
+static bool GmIsVisible(void* p) { return ((bool (__thiscall*)(void*))(g_uiBase + RVA_UI_PanelIsVisible))(p); }
+static bool GmIsEnabled(void* p) { return ((bool (__thiscall*)(void*))(g_uiBase + RVA_UI_PanelIsEnabled))(p); }
+static void GmText(void* p, WCHAR* buf, int cch) {
+    buf[0] = 0;
+    ((void (__thiscall*)(void*, WCHAR*, int))VSLOT(p, LBL_GetTextW))(p, buf, cch * (int)sizeof(WCHAR));
+    buf[cch - 1] = 0;
+}
+static bool GmIsMenuItem(BYTE* it) {            // a vgui::MenuItem (or one that keeps its FireActionSignal)
+    return Readable(it) && Readable(*(void**)it) && VSLOT(it, MI_FireActionSignal) == g_uiBase + RVA_UI_MenuItemFire;
+}
+static BYTE* GmCascade(BYTE* it) {
+    if (!GmIsMenuItem(it)) return nullptr;
+    BYTE* m = ((ThisNoArg_t)(g_uiBase + RVA_UI_PHandleGet))(it + kMiCascade, nullptr);
+    return Readable(m) ? m : nullptr;
+}
+static bool GmMbOk(GmWin& w) { return Readable(w.mb) && *(void**)w.mb == w.mbVt; }
+static BYTE* GmBtn(GmWin& w, int b) {
+    if (!GmMbOk(w)) return nullptr;
+    int n = *(int*)(w.mb + kMbBtnCount);
+    BYTE** v = *(BYTE***)(w.mb + kMbBtns);
+    if (b < 0 || b >= n || b >= kGmBtns || !Readable(v) || !Readable(v[b]) || !Readable(*(void**)v[b])) return nullptr;
+    return v[b];
+}
+static BYTE* GmBtnMenu(GmWin& w, int b) {
+    BYTE* btn = GmBtn(w, b);
+    BYTE* m = btn ? ((ThisNoArg_t)VSLOT(btn, MBTN_GetMenu))(btn, nullptr) : nullptr;
+    return Readable(m) ? m : nullptr;
+}
+static BYTE* GmItemAt(BYTE* menu, int idx) {   // only an index that is in the list
+    if (!Readable(menu)) return nullptr;
+    BYTE* list = *(BYTE**)(menu + kMnList);
+    int i = *(int*)(menu + kMnHead);
+    for (int g = 0; i != -1 && g < 512; g++) {
+        BYTE* el = list + i * 12;
+        if (!Readable(el)) return nullptr;
+        if (i == idx) return Readable(*(BYTE**)el) ? *(BYTE**)el : nullptr;
+        i = *(int*)(el + 8);
+    }
+    return nullptr;
+}
+static BYTE* GmResolveMenu(GmWin& w, const GmPath& p) {
+    if (p.n < 1) return nullptr;
+    BYTE* menu = GmBtnMenu(w, p.i[0]);
+    for (int k = 1; menu && k < p.n; k++) menu = GmCascade(GmItemAt(menu, p.i[k]));
+    return menu;
+}
+static UINT GmNewId(GmWin& w, const GmPath& p, const WCHAR* text) {
+    if (g_gmNIds >= (int)kGmIds) return 0;
+    g_gmIds[g_gmNIds] = { &w, p, GmHash(text) };
+    return kGmFirstId + g_gmNIds++;
+}
+static int GmSubIndex(GmWin& w, HMENU h) {
+    for (int i = 0; i < w.nsubs; i++) if (w.subs[i].h == h) return i;
+    return -1;
+}
+// Empties one of our menus. DeleteMenu destroys its cascading menus too: they are forgotten.
+static void GmClear(GmWin& w, HMENU h, const GmPath& p) {
+    while (GetMenuItemCount(h) > 0 && DeleteMenu(h, 0, MF_BYPOSITION)) {}
+    for (int i = 0; i < w.nsubs; )
+        if (w.subs[i].path.n > p.n && !memcmp(w.subs[i].path.i, p.i, p.n * sizeof(WORD))) w.subs[i] = w.subs[--w.nsubs];
+        else i++;
+}
+static void GmFill(GmWin& w, HMENU h, const GmPath& mp) {
+    GmClear(w, h, mp);
+    BYTE* menu = GmResolveMenu(w, mp);
+    if (!menu) return;
+    BYTE* list = *(BYTE**)(menu + kMnList);
+    int nsep = *(int*)(menu + kMnSepCount);
+    int* seps = *(int**)(menu + kMnSeps);
+    if (nsep < 0 || nsep > 256 || (nsep && !Readable(seps))) nsep = 0;
+    bool any = false, sep = false;
+    int i = *(int*)(menu + kMnHead);
+    for (int pos = 0; i != -1 && pos < 256; pos++) {
+        BYTE* el = list + i * 12;
+        if (!Readable(el)) break;
+        BYTE* it = *(BYTE**)el;
+        int idx = i;
+        i = *(int*)(el + 8);
+        if (Readable(it) && Readable(*(void**)it) && GmIsVisible(it)) {
+            WCHAR t[256];
+            GmText(it, t, 256);
+            if (t[0]) {
+                if (sep && any) AppendMenuW(h, MF_SEPARATOR, 0, nullptr);
+                sep = false;
+                any = true;
+                bool mi = GmIsMenuItem(it);
+                UINT fl = MF_STRING | (GmIsEnabled(it) ? 0 : MF_GRAYED);
+                if (mi && it[kMiCheckable] && it[kMiChecked]) fl |= MF_CHECKED;
+                GmPath ip = mp;
+                ip.i[ip.n++] = (WORD)idx;
+                BYTE* casc = mi ? GmCascade(it) : nullptr;
+                HMENU c = casc && mp.n < kGmDepth && w.nsubs < kGmSubs ? CreatePopupMenu() : nullptr;
+                if (c) {
+                    w.subs[w.nsubs++] = { c, ip };
+                    AppendMenuW(h, fl | MF_POPUP, (UINT_PTR)c, t);
+                } else {
+                    UINT id = mi && !casc && idx < 0x10000 ? GmNewId(w, ip, t) : 0;
+                    AppendMenuW(h, id ? fl : (fl | MF_GRAYED), id, t);
+                }
+            }
+        }
+        for (int s = 0; s < nsep; s++) if (seps[s] == pos) sep = true;
+    }
+}
+// The top level: one menu per visible menu bar button. Rebuilt only when the buttons change.
+static void GmTop(GmWin& w) {
+    if (!w.top || !GmMbOk(w)) return;
+    static struct { int b; WCHAR t[64]; } vis[kGmBtns];      // (VGui thread only)
+    static WCHAR sig[1200];
+    int nv = 0, sl = 0;
+    sig[0] = 0;
+    int n = *(int*)(w.mb + kMbBtnCount);
+    for (int b = 0; b < n && b < kGmBtns; b++) {
+        BYTE* btn = GmBtn(w, b);
+        if (!btn || !GmIsVisible(btn) || !GmBtnMenu(w, b)) continue;
+        GmText(btn, vis[nv].t, 64);
+        if (!vis[nv].t[0]) continue;
+        vis[nv].b = b;
+        sl += wsprintfW(sig + sl, L"%d:%s|", b, vis[nv].t);
+        nv++;
+    }
+    if (!lstrcmpW(sig, w.sig)) return;
+    lstrcpyW(w.sig, sig);
+    while (GetMenuItemCount(w.top) > 0 && RemoveMenu(w.top, 0, MF_BYPOSITION)) {}
+    for (int k = 0; k < nv; k++) {
+        int b = vis[k].b;
+        GmPath p{};
+        p.n = 1; p.i[0] = (WORD)b;
+        if (!w.btnMenu[b] && w.nsubs < kGmSubs && (w.btnMenu[b] = CreatePopupMenu())) w.subs[w.nsubs++] = { w.btnMenu[b], p };
+        if (!w.btnMenu[b]) continue;
+        GmFill(w, w.btnMenu[b], p);
+        AppendMenuW(w.top, MF_POPUP | MF_STRING, (UINT_PTR)w.btnMenu[b], vis[k].t);
+    }
+    char names[600]; int nn = 0; names[0] = 0;
+    for (int k = 0; k < nv && nn < 500; k++) nn += wsprintfA(names + nn, " [%ls]", vis[k].t);
+    Log("vgui-global-menu: window %p - menus:%s", w.hwnd, nv ? names : " (none)");
+}
+static void GmRun(GmWin& w, UINT id) {
+    int k = (int)id - (int)kGmFirstId;
+    if (k < 0 || k >= g_gmNIds || g_gmIds[k].w != &w) { Log("vgui-global-menu: command %#x is not one given out for this window - ignored", id); return; }
+    GmId e = g_gmIds[k];
+    GmPath mp = e.p;
+    mp.n--;
+    BYTE* it = GmItemAt(GmResolveMenu(w, mp), e.p.i[e.p.n - 1]);
+    WCHAR t[256]; t[0] = 0;
+    if (it && GmIsMenuItem(it)) GmText(it, t, 256);
+    if (!it || !GmIsMenuItem(it) || GmHash(t) != e.hash || !GmIsVisible(it) || !GmIsEnabled(it) || GmCascade(it)) {
+        Log("vgui-global-menu: the menu item for command %#x changed or is off - not run", id); return;
+    }
+    Log("vgui-global-menu: [%ls] chosen in the global menu bar", t);
+    ((NoArg_t)VSLOT(it, MI_FireActionSignal))(it);
+}
+// Takes our menu off the window if the mod attached it, and puts the property back.
+static void GmCheck(GmWin& w) {
+    if (!w.bound) return;
+    if (GetMenu(w.hwnd) == w.top) {
+        SetMenu(w.hwnd, nullptr);
+        if (w.holder) SetMenu(w.holder, w.top);
+        if (!w.attachedLogged) { w.attachedLogged = true; Log("vgui-global-menu: window %p - the menu was attached to it (the mod's settings changed or it stopped) - taken off again", w.hwnd); }
+    }
+    if ((HMENU)GetPropW(w.hwnd, kGmProp) != w.top) SetPropW(w.hwnd, kGmProp, (HANDLE)w.top);
+    GmTop(w);
+}
+static void GmUnbind(GmWin& w) {
+    if (w.bound && IsWindow(w.hwnd)) {
+        KillTimer(w.hwnd, kGmTimer);
+        RemovePropW(w.hwnd, kGmProp);
+        if (GetMenu(w.hwnd) == w.top) SetMenu(w.hwnd, nullptr);
+    }
+    if (w.holder) { SetMenu(w.holder, nullptr); DestroyWindow(w.holder); }
+    if (w.top) while (GetMenuItemCount(w.top) > 0 && RemoveMenu(w.top, 0, MF_BYPOSITION)) {}
+    for (HMENU m : w.btnMenu) if (m) DestroyMenu(m);
+    if (w.top) DestroyMenu(w.top);
+    for (int i = 0; i < g_gmNIds; i++) if (g_gmIds[i].w == &w) g_gmIds[i].w = nullptr;
+    Log("vgui-global-menu: window %p gone - its menus removed", w.hwnd);
+    w = {};
+}
+static LRESULT CALLBACK GmProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
+    GmWin* w = nullptr;
+    for (auto& e : g_gm) if (e.bound && e.hwnd == h) w = &e;
+    if (!w) return DefWindowProcW(h, m, wp, lp);
+    LONG_PTR orig = w->orig;
+    bool uni = w->uni;
+    auto pass = [&]() { return uni ? CallWindowProcW((WNDPROC)orig, h, m, wp, lp) : CallWindowProcA((WNDPROC)orig, h, m, wp, lp); };
+    bool attached = w->top && GetMenu(h) == w->top;
+    switch (m) {
+    case WM_INITMENU:
+        if ((HMENU)wp == w->top) {
+            for (int i = 0; i < g_gmNIds; i++) if (g_gmIds[i].w == w) g_gmIds[i].w = nullptr;
+            bool others = false;
+            for (int i = 0; i < g_gmNIds; i++) if (g_gmIds[i].w) others = true;
+            if (!others) g_gmNIds = 0;
+            GmTop(*w);
+            return 0;
+        }
+        break;
+    case WM_INITMENUPOPUP: {
+        int s = GmSubIndex(*w, (HMENU)wp);
+        if (s >= 0) { GmPath p = w->subs[s].path; GmFill(*w, (HMENU)wp, p); return 0; }
+        break;
+    }
+    case WM_UNINITMENUPOPUP:
+        if (GmSubIndex(*w, (HMENU)wp) >= 0) return 0;
+        break;
+    case WM_COMMAND:
+        if (!lp && HIWORD(wp) == 0 && LOWORD(wp) >= kGmFirstId && LOWORD(wp) < kGmFirstId + kGmIds) { GmRun(*w, LOWORD(wp)); return 0; }
+        break;
+    case WM_TIMER:
+        if (wp == kGmTimer) { GmCheck(*w); return 0; }
+        break;
+    case WM_NCCALCSIZE:
+        if (attached) PostMessageW(h, g_gmFixMsg, 0, 0);
+        break;
+    case WM_NCPAINT:
+        if (attached) { PostMessageW(h, g_gmFixMsg, 0, 0); return 0; }
+        break;
+    case WM_SYSCOMMAND:
+        if (attached && (wp & 0xFFF0) == SC_KEYMENU) return 0;
+        break;
+    case WM_NCDESTROY: {
+        LRESULT r = pass();
+        GmUnbind(*w);
+        return r;
+    }
+    }
+    if (g_gmFixMsg && m == g_gmFixMsg) { GmCheck(*w); return 0; }
+    return pass();
+}
+static BOOL CALLBACK GmFindPopup(HWND h, LPARAM lp) {
+    struct Ctx { int x, y, cx, cy, hits; HWND found; }& c = *(Ctx*)lp;
+    char cls[32];
+    RECT r;
+    if (GetClassNameA(h, cls, sizeof(cls)) && !lstrcmpA(cls, "vguiPopupWindow") && GetWindowRect(h, &r) &&
+        r.left == c.x && r.top == c.y && r.right - r.left == c.cx && r.bottom - r.top == c.cy) { c.found = h; c.hits++; }
+    return TRUE;
+}
+static HWND GmHwndOf(void* dlg, const char** how) {
+    auto ours = [](HWND x) {
+        return x && IsWindow(x) && GetWindowThreadProcessId(x, nullptr) == GetCurrentThreadId() && !(GetWindowLongW(x, GWL_STYLE) & WS_CHILD);
+    };
+    void* ip = ((Getter_t)UiF(F_IPanelGetter))();
+    if (!ip) return nullptr;
+    void* plat = ((void* (__thiscall*)(void*, uintptr_t))VSLOT(ip, IP_Plat))(ip, PanelVP(dlg));
+    HWND h = Readable(plat) ? *(HWND*)plat : nullptr;
+    if (ours(h)) { *how = "IPanel::Plat"; return h; }
+    struct Ctx { int x, y, cx, cy, hits; HWND found; } c{};
+    PanelGetPos(dlg, &c.x, &c.y);
+    PanelGetSize(dlg, &c.cx, &c.cy);
+    if (c.cx <= 0 || c.cy <= 0) return nullptr;
+    EnumThreadWindows(GetCurrentThreadId(), GmFindPopup, (LPARAM)&c);
+    if (c.hits == 1 && ours(c.found)) { *how = "position and size"; return c.found; }
+    return nullptr;
+}
+static bool GmBind(GmWin& w) {
+    const char* how = "";
+    HWND h = GmHwndOf(w.dlg, &how);
+    if (!h) return false;
+    for (auto& e : g_gm) if (e.bound && e.hwnd == h) return false;       // (another dialog has it)
+    if (!g_gmFixMsg) g_gmFixMsg = RegisterWindowMessageW(L"sc_ext.GlobalMenu.Fix");
+    w.top = CreateMenu();
+    if (!w.top) return false;
+    w.uni = IsWindowUnicode(h) != 0;
+    w.hwnd = h;
+    w.bound = true;                                  // (before the subclass: GmProc looks it up)
+    w.orig = w.uni ? SetWindowLongW(h, GWL_WNDPROC, (LONG)(LONG_PTR)&GmProc) : SetWindowLongA(h, GWL_WNDPROC, (LONG)(LONG_PTR)&GmProc);
+    if (!w.orig) { w.bound = false; w.hwnd = nullptr; DestroyMenu(w.top); w.top = nullptr; return false; }
+    w.holder = CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr);
+    if (w.holder && !SetMenu(w.holder, w.top)) { DestroyWindow(w.holder); w.holder = nullptr; }
+    Log("vgui-global-menu: dialog %s -> window %p (found by %s)", P(w.dlg).s, h, how);
+    GmTop(w);
+    SetPropW(h, kGmProp, (HANDLE)w.top);
+    SetTimer(h, kGmTimer, 2000, nullptr);
+    return true;
+}
+static void CALLBACK GmRetry(HWND, UINT, UINT_PTR, DWORD) {
+    bool pending = false;
+    for (auto& w : g_gm) {
+        if (!w.dlg || w.bound) continue;
+        if (!Readable(w.dlg) || *(void**)w.dlg != w.dlgVt || ++w.tries > 60) {
+            Log("vgui-global-menu: dialog %s - no window found for it - left alone", P(w.dlg).s);
+            w = {};
+            continue;
+        }
+        if (!GmBind(w)) pending = true;
+    }
+    if (!pending && g_gmRetryTimer) { KillTimer(nullptr, g_gmRetryTimer); g_gmRetryTimer = 0; }
+}
+// From the root dialogs' menu updater (FriendsMenuUpd_Hook), on the VGui thread.
+static void GmRegister(void* dlg, BYTE* mb) {
+    if (!dlg || !mb || !g_uiBase) return;
+    GmWin* w = nullptr;
+    GmWin* free = nullptr;
+    for (auto& e : g_gm) { if (e.dlg == dlg) w = &e; else if (!e.dlg && !free) free = &e; }
+    if (!w) {
+        if (!free) return;
+        w = free;
+        *w = {};
+        w->dlg = dlg;
+        w->dlgVt = *(void**)dlg;
+    }
+    w->mb = mb;
+    w->mbVt = *(void**)mb;
+    if (w->bound) { GmTop(*w); return; }
+    if (!GmBind(*w) && !g_gmRetryTimer) g_gmRetryTimer = SetTimer(nullptr, 0, 1000, GmRetry);
+}
+static bool ArmGlobalMenu(BYTE* base) {
+    struct Sig { DWORD rva; BYTE b[12]; int n; };
+    static const Sig sigs[] = {
+        { RVA_UI_PanelIsEnabled, { 0x53, 0x56, 0x57, 0x8B, 0xF1, 0xE8 }, 6 },
+        { 0x7C3891,              { 0x8B, 0xBA, 0xF0, 0x00, 0x00, 0x00 }, 6 },          //   IPanel::IsEnabled (slot F0h)
+        { RVA_UI_PanelIsVisible, { 0x53, 0x56, 0x57, 0x8B, 0xF1, 0xE8 }, 6 },
+        { RVA_UI_PHandleGet,     { 0x53, 0x56, 0x8B, 0xF1, 0x83, 0x3E, 0xFF, 0x74, 0x39, 0xE8 }, 10 },
+        { 0x7BDCD7,              { 0x8B, 0xB1, 0xEC, 0x00, 0x00, 0x00 }, 6 },          //   IPanel::GetPanel (slot ECh: Plat is E4h)
+        { 0x7D9029,              { 0x8B, 0x8E, 0x00, 0x01, 0x00, 0x00, 0x8B, 0x96, 0x44, 0x01, 0x00, 0x00 }, 12 },   // AddSeparator: count, dividers
+        { 0x7D903D,              { 0x8B, 0x86, 0x38, 0x01, 0x00, 0x00 }, 6 },
+        { 0x7DBF96,              { 0x8B, 0x86, 0xF4, 0x00, 0x00, 0x00 }, 6 },          // SetItemVisible: list head,
+        { 0x7DBFA1,              { 0x8B, 0x8E, 0xE8, 0x00, 0x00, 0x00 }, 6 },          //   elements,
+        { 0x7DBFF1,              { 0x8B, 0x44, 0xB9, 0x08 }, 4 },                      //   next
+        { RVA_UI_MenuItemFire,   { 0x55, 0x8B, 0xEC, 0x51, 0x53, 0x8B, 0xD9, 0x56, 0x57 }, 9 },
+        { 0x85B639,              { 0x8D, 0x8B, 0x4C, 0x01, 0x00, 0x00 }, 6 },          //   cascading menu
+        { 0x85B6C1,              { 0x80, 0xBB, 0x50, 0x01, 0x00, 0x00, 0x00 }, 7 },    //   checkable
+        { 0x85B6DB,              { 0x80, 0xBB, 0x51, 0x01, 0x00, 0x00, 0x00 }, 7 },    //   checked
+        { RVA_UI_LabelGetTextW,  { 0x55, 0x8B, 0xEC, 0x8B, 0x89, 0xD0, 0x00, 0x00, 0x00, 0x8B, 0x01, 0x5D }, 12 },
+        { 0x865459,              { 0x39, 0xB7, 0xDC, 0x00, 0x00, 0x00 }, 6 },          // MenuBar: button count,
+        { 0x865465,              { 0x8B, 0x87, 0xD0, 0x00, 0x00, 0x00 }, 6 },          //   buttons,
+        { 0x865470,              { 0xFF, 0x90, 0xD4, 0x02, 0x00, 0x00 }, 6 },          //   MenuButton::GetMenu
+    };
+    for (const auto& sg : sigs)
+        for (int k = 0; k < sg.n; k++)
+            if (base[sg.rva + k] != sg.b[k]) { Log("vgui-global-menu: code at %#x does not match - not armed", (unsigned)sg.rva); return false; }
+    void** mi = (void**)(base + RVA_UI_MenuItemVtbl2);
+    if (mi[MI_FireActionSignal / 4] != base + RVA_UI_MenuItemFire || mi[LBL_GetTextW / 4] != base + RVA_UI_LabelGetTextW) {
+        Log("vgui-global-menu: MenuItem's vtable differs - not armed"); return false;
+    }
+    if (!CheckUiTable(base)) { Log("vgui-global-menu: SteamUI helper table differs - not armed"); return false; }
+    return true;
+}
+
 static void ArmFriendsMenuInvisible(BYTE* base) {
     if (g_fuiSnooze) ArmMenuSnooze(base);
-    if (!g_fuiInvisible && !g_uiSnoozeOk) return;
+    if (g_gmOn) g_gmOn = ArmGlobalMenu(base);
+    if (!g_fuiInvisible && !g_uiSnoozeOk && !g_gmOn) return;
     const BYTE* helper = base + RVA_UI_MenuBarSetItemVisible;
     static const BYTE kHelper[9] = { 0x55, 0x8B, 0xEC, 0x56, 0x57, 0x8B, 0xF9, 0x33, 0xF6 };
     static const BYTE kGate[7]   = { 0x80, 0x3D, 0x5C, 0xBA, 0xCE, 0x3A, 0x00 };
@@ -17828,6 +18272,7 @@ static void ArmFriendsMenuInvisible(BYTE* base) {
     if (st == MH_OK) {
         if (g_fuiInvisible) Log("vgui-friends-invisible: ON - main window Friends menu (regular and mini) shows Invisible above Offline");
         if (g_uiSnoozeOk) Log("vgui-friends-snooze: ON - main window Friends menu (regular and mini) shows Snooze after Away");
+        if (g_gmOn) Log("vgui-global-menu: ON - the main window's menus (regular and mini) are offered to a global menu bar");
     }
     else             Log("vgui-friends-invisible: MH_EnableHook failed (%d)", (int)st);
 }
